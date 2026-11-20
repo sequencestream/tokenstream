@@ -71,6 +71,7 @@ export const zhCN = {
     leaveMaintenance: '退出维护',
     rotate: '轮换凭证',
     createCredential: '创建凭证',
+    submit: '提交',
     createProvider: '创建提供方',
     createAccount: '创建账号',
     saveSettings: '保存设置',

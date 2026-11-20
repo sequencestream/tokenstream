@@ -207,12 +207,14 @@ const CREDENTIAL_BOUNDS = { maxConcurrent: 4, maxRate: 20, maxWebsockets: 2 }
 
 async function issueCredential(page, providerName, keyName) {
   await page.getByRole('button', { name: 'Credentials' }).click()
-  await page.getByPlaceholder('ci').fill(keyName)
-  await page.locator('.binding').filter({ hasText: providerName }).locator('input').check()
-  await page.getByLabel('Max concurrent requests').fill(String(CREDENTIAL_BOUNDS.maxConcurrent))
-  await page.getByLabel('Max requests per second').fill(String(CREDENTIAL_BOUNDS.maxRate))
-  await page.getByLabel('Max WebSocket connections').fill(String(CREDENTIAL_BOUNDS.maxWebsockets))
   await page.getByRole('button', { name: 'Create credential' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Issue credential' })
+  await dialog.getByPlaceholder('ci').fill(keyName)
+  await dialog.locator('.binding').filter({ hasText: providerName }).locator('input').check()
+  await dialog.getByLabel('Max concurrent requests').fill(String(CREDENTIAL_BOUNDS.maxConcurrent))
+  await dialog.getByLabel('Max requests per second').fill(String(CREDENTIAL_BOUNDS.maxRate))
+  await dialog.getByLabel('Max WebSocket connections').fill(String(CREDENTIAL_BOUNDS.maxWebsockets))
+  await dialog.getByRole('button', { name: 'Submit', exact: true }).click()
   await page.locator('.credential-card code').waitFor()
   const secret = (await page.locator('.credential-card code').innerText()).trim()
   await page.getByRole('button', { name: 'I have stored it' }).click()
@@ -445,11 +447,13 @@ async function runSuite(browser, origin, label) {
     // A bound of zero would forbid all traffic rather than bound it, so the page
     // refuses it and issues nothing instead of sending a form the server rejects.
     await page.getByRole('button', { name: 'Credentials' }).click()
-    await page.getByPlaceholder('ci').fill(`${keyName}-rejected`)
-    await page.locator('.binding').filter({ hasText: providerName }).locator('input').check()
-    await page.getByLabel('Max concurrent requests').fill('0')
     await page.getByRole('button', { name: 'Create credential' }).click()
-    await page.getByText('A bound must be at least 1.').waitFor()
+    const rejectedDialog = page.getByRole('dialog', { name: 'Issue credential' })
+    await rejectedDialog.getByPlaceholder('ci').fill(`${keyName}-rejected`)
+    await rejectedDialog.locator('.binding').filter({ hasText: providerName }).locator('input').check()
+    await rejectedDialog.getByLabel('Max concurrent requests').fill('0')
+    await rejectedDialog.getByRole('button', { name: 'Submit', exact: true }).click()
+    await rejectedDialog.getByText('A bound must be at least 1.').waitFor()
     assert.equal(await page.getByRole('row').filter({ hasText: `${keyName}-rejected` }).count(), 0)
 
     await page.reload({ waitUntil: 'networkidle' })

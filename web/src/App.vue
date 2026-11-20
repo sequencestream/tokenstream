@@ -112,6 +112,8 @@ const keyForm = reactive({
   default_provider_id: null as number | null,
   bounds: emptyBoundDrafts(),
 })
+const credentialDialog = ref<HTMLDialogElement | null>(null)
+const issuingCredential = ref(false)
 
 // The credential row the page is editing, and its draft. The draft is separate
 // from the list so abandoning an edit leaves the listed credential untouched.
@@ -163,6 +165,7 @@ async function runAction(action: () => Promise<void>) {
       keyPage.value = { ...emptyApiKeyPage }
       accountPage.value = { ...emptyAccountPage }
       cancelCreate()
+      closeCredentialDialog()
       dismissSecret()
     }
   } finally {
@@ -217,6 +220,7 @@ async function signOut() {
     accountPage.value = { ...emptyAccountPage }
     cancelCreate()
     cancelKeyEdit()
+    closeCredentialDialog()
     dismissSecret()
     activeView.value = 'keys'
   })
@@ -225,6 +229,11 @@ async function signOut() {
 /** Keeps the credential form pointing at the signed-in account by default. */
 watch(ownAccountId, (id) => {
   if (id && !keyForm.account_id) keyForm.account_id = id
+})
+
+/** Closes the issue dialog when the operator leaves the credential list. */
+watch(activeView, (view) => {
+  if (view !== 'keys') closeCredentialDialog()
 })
 
 async function loadMoreProviders() {
@@ -434,6 +443,47 @@ function resetKeyForm() {
   Object.assign(keyForm.bounds, emptyBoundDrafts())
 }
 
+/** Opens a blank issue dialog over the credential list. */
+function beginIssue() {
+  const dialog = credentialDialog.value
+  if (!dialog || dialog.open) return
+  resetKeyForm()
+  clearFeedback()
+  issuingCredential.value = true
+  dialog.showModal()
+  dialog.querySelector<HTMLInputElement>('input')?.focus()
+}
+
+/** Closes the issue dialog. A dialog that is already closed stays closed. */
+function closeCredentialDialog() {
+  credentialDialog.value?.close()
+}
+
+/** Drops the draft when the dialog finishes closing, including Escape. */
+function onCredentialDialogClose() {
+  issuingCredential.value = false
+  resetKeyForm()
+}
+
+/**
+ * Keeps a submit that is still in flight from being abandoned by Escape.
+ * A dismissal drops the dialog's validation error so it does not remain on the list.
+ */
+function onCredentialDialogCancel(event: Event) {
+  if (busy.value) {
+    event.preventDefault()
+    return
+  }
+  errorMessage.value = null
+}
+
+/** Closes the dialog from its Cancel button and drops a validation error with it. */
+function cancelIssue() {
+  if (busy.value) return
+  errorMessage.value = null
+  closeCredentialDialog()
+}
+
 async function issueKey() {
   const bounds = readBounds(keyForm.bounds, CREDENTIAL_BOUND_FIELDS)
   if ('error' in bounds) {
@@ -451,6 +501,7 @@ async function issueKey() {
     })
     showSecret(issued.api_key_secret, page('credential.forName', { name: issued.api_key.name }))
     resetKeyForm()
+    closeCredentialDialog()
     keyPage.value = await loadApiKeys(api, keyPage.value, true)
   })
 }
@@ -810,6 +861,13 @@ onMounted(restoreSession)
           <p class="lede">{{ viewLede(activeView) }}</p>
         </div>
         <button
+          v-if="activeView === 'keys' && !issuingCredential"
+          class="button primary"
+          type="button"
+          :disabled="busy"
+          @click="beginIssue"
+        >{{ t('action.createCredential') }}</button>
+        <button
           v-if="isAdmin && activeView === 'providers' && !creatingProvider"
           class="button primary"
           type="button"
@@ -825,7 +883,7 @@ onMounted(restoreSession)
         >{{ t('action.newAccount') }}</button>
       </section>
 
-      <p v-if="errorMessage" class="alert error" role="alert">{{ show(errorMessage) }}</p>
+      <p v-if="errorMessage && !issuingCredential" class="alert error" role="alert">{{ show(errorMessage) }}</p>
       <p v-if="notice" class="alert success" role="status">{{ show(notice) }}</p>
 
       <section v-if="oneTimeSecret" class="credential-card" aria-live="assertive">
@@ -853,12 +911,19 @@ onMounted(restoreSession)
       </section>
 
       <template v-if="activeView === 'keys'">
-        <section class="card create-card">
-          <div class="section-title">
-            <h2>{{ t('credential.issueTitle') }}</h2>
-            <span class="section-note">{{ t('credential.issueNote') }}</span>
-          </div>
+        <dialog
+          ref="credentialDialog"
+          class="modal"
+          aria-labelledby="credential-issue-title"
+          @close="onCredentialDialogClose"
+          @cancel="onCredentialDialogCancel"
+        >
           <form class="provider-form" @submit.prevent="issueKey">
+            <div class="section-title wide">
+              <h2 id="credential-issue-title">{{ t('credential.issueTitle') }}</h2>
+              <span class="section-note">{{ t('credential.issueNote') }}</span>
+            </div>
+            <p v-if="errorMessage" class="alert error wide" role="alert">{{ show(errorMessage) }}</p>
             <label>{{ t('credential.name') }}<input v-model="keyForm.name" maxlength="128" required placeholder="ci" /></label>
             <label v-if="isAdmin">
               {{ t('credential.owningAccount') }}
@@ -900,10 +965,11 @@ onMounted(restoreSession)
               <p class="section-note">{{ t('bounds.note') }}</p>
             </fieldset>
             <div class="actions wide">
-              <button class="button primary" :disabled="busy" :title="keyForm.provider_ids.length === 0 ? t('credential.bindTitle') : undefined">{{ t('action.createCredential') }}</button>
+              <button class="button primary" :disabled="busy" :title="keyForm.provider_ids.length === 0 ? t('credential.bindTitle') : undefined">{{ t('action.submit') }}</button>
+              <button class="button ghost" type="button" :disabled="busy" @click="cancelIssue">{{ t('action.cancel') }}</button>
             </div>
           </form>
-        </section>
+        </dialog>
 
         <section class="card table-card" :aria-label="t('credential.tableLabel')">
           <div class="table-wrap">
@@ -1705,6 +1771,20 @@ input:focus, select:focus {
 .actions { display: flex; flex-wrap: wrap; gap: var(--space-compact); }
 .credential-card .actions { grid-column: 1 / -1; }
 .create-card, .filters-card { width: 100%; margin-bottom: var(--space-2); padding: var(--space-3); }
+.modal {
+  width: min(736px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  padding: var(--space-3);
+  overflow: auto;
+  color: var(--color-ink);
+  background: var(--color-paper);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  box-shadow: none;
+}
+.modal::backdrop { background: rgba(26, 33, 29, .32); }
+.modal .section-title, .modal .alert { margin-bottom: 0; }
 .section-title {
   display: flex;
   align-items: baseline;

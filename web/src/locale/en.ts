@@ -89,6 +89,7 @@ export const en = {
     leaveMaintenance: 'Leave maintenance',
     rotate: 'Rotate credential',
     createCredential: 'Create credential',
+    submit: 'Submit',
     createProvider: 'Create provider',
     createAccount: 'Create account',
     saveSettings: 'Save settings',
