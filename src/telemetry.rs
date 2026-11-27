@@ -26,7 +26,7 @@ use crate::domain::{ProviderHealthState, TransportType};
 
 const LATENCY_BUCKETS_SECONDS: [f64; 10] =
     [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
-const FAILURE_CATEGORY_COUNT: usize = 19;
+const FAILURE_CATEGORY_COUNT: usize = 20;
 const SUBSCRIBER_COUNT: usize = 1;
 const TRANSPORT_COUNT: usize = 2;
 const RESULT_COUNT: usize = 4;
@@ -351,7 +351,8 @@ pub enum ProxyFailureCategory {
     DownstreamCancelled,
     MessageTooLarge,
     RelayFailed,
-    ModelAliasUnavailable,
+    ModelNotAllowed,
+    ModelUnavailable,
     InvalidModelField,
 }
 
@@ -374,7 +375,8 @@ impl ProxyFailureCategory {
         Self::DownstreamCancelled,
         Self::MessageTooLarge,
         Self::RelayFailed,
-        Self::ModelAliasUnavailable,
+        Self::ModelNotAllowed,
+        Self::ModelUnavailable,
         Self::InvalidModelField,
     ];
 
@@ -401,7 +403,8 @@ impl ProxyFailureCategory {
             Self::DownstreamCancelled => "downstream_cancelled",
             Self::MessageTooLarge => "message_too_large",
             Self::RelayFailed => "relay_failed",
-            Self::ModelAliasUnavailable => "model_alias_unavailable",
+            Self::ModelNotAllowed => "model_not_allowed",
+            Self::ModelUnavailable => "model_unavailable",
             Self::InvalidModelField => "invalid_model_field",
         }
     }
@@ -428,7 +431,8 @@ impl ProxyFailureCategory {
             | Self::AccountDisabled
             | Self::KeyExpired
             | Self::NoProviderSelected
-            | Self::ModelAliasUnavailable
+            | Self::ModelNotAllowed
+            | Self::ModelUnavailable
             | Self::InvalidModelField
             | Self::UnsupportedRoute
             | Self::InvalidUpgrade

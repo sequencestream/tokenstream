@@ -17,6 +17,7 @@ function key(id: number, accountId = 1): ApiKey {
     max_concurrent_requests: null,
     max_requests_per_second: null,
     max_websockets: null,
+    models: [],
     created_at: '2026-09-01T00:00:00Z',
   }
 }

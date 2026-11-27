@@ -29,6 +29,10 @@ import time
 from pathlib import Path
 
 PAYLOAD = b'opaque\x00unknown{not-json}'
+TEST_MODEL = 'test-model'
+# A request names a custom model whose upstream name is the same, so the body
+# the upstream receives is the body the client sent.
+REQUEST = b'{"model":"test-model","input":"opaque\\u0000unknown{not-json}"}'
 # Makes request-log writes fail without affecting the provider reads that
 # authentication depends on, so only the logging path is under fault.
 FAULT_TRIGGER = """
@@ -235,7 +239,7 @@ def rss_kib(pid):
 
 def open_http_stream(port, credential, mode, opened):
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
-    connection.request('POST', '/v1/responses', PAYLOAD, {
+    connection.request('POST', '/v1/responses', REQUEST, {
         'authorization': 'Bearer ' + credential,
         'x-test-mode': mode,
     })
@@ -318,7 +322,7 @@ def accepted_count():
 def timed_proxy_request(port, headers, timeout=20):
     started = time.monotonic()
     try:
-        status, _, _ = exchange(port, 'POST', '/v1/responses', PAYLOAD, headers, timeout=timeout)
+        status, _, _ = exchange(port, 'POST', '/v1/responses', REQUEST, headers, timeout=timeout)
         return status, time.monotonic() - started, None
     except Exception as error:
         return None, time.monotonic() - started, repr(error)
@@ -406,11 +410,22 @@ def create_limited_provider(admin_port, auth, name, endpoint, concurrency, rate)
     return json.loads(response)['id']
 
 
+def custom_models(admin_port, auth, provider_id):
+    """Allows the test model on a provider and names it as the only custom model."""
+    body = json.dumps({'upstream_model': TEST_MODEL, 'cost_ratio': '1'}).encode()
+    status, _, response = exchange(
+        admin_port, 'POST', f'/admin/api/providers/{provider_id}/models', body, auth)
+    assert status == 201, (status, response)
+    model_id = json.loads(response)['id']
+    return [{'name': TEST_MODEL, 'is_default': True, 'provider_model_ids': [model_id]}]
+
+
 def create_limited_credential(admin_port, auth, name, provider_id, concurrency, rate, websockets):
     """A credential that carries its own admission bounds."""
     body = json.dumps({
         'account_id': 1, 'name': name, 'provider_ids': [provider_id],
         'default_provider_id': provider_id, 'status': 'enabled',
+        'models': custom_models(admin_port, auth, provider_id),
         'max_concurrent_requests': concurrency,
         'max_requests_per_second': rate,
         'max_websockets': websockets,
@@ -425,6 +440,7 @@ def issue_credential(admin_port, auth, name, provider_id):
     body = json.dumps({
         'account_id': 1, 'name': f'key-{name}', 'provider_ids': [provider_id],
         'default_provider_id': provider_id, 'status': 'enabled',
+        'models': custom_models(admin_port, auth, provider_id),
     }).encode()
     status, _, response = exchange(admin_port, 'POST', '/admin/api/api-keys', body, auth)
     assert status == 201, (status, response)
@@ -625,7 +641,7 @@ def run():
                         pass
                     blocker.close()
                 wait_for(
-                    lambda: exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0] == 200,
+                    lambda: exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0] == 200,
                     'the data plane did not recover after the database lock was released')
 
                 print('releasing the long-lived clients and confirming capacity returns')
@@ -648,17 +664,17 @@ def run():
                 print(f'  after release rss {released_rss} KiB (peak {peak_rss} KiB)  '
                       f'fds {released_fds} (peak {peak_fds})  dropped_logs {dropped_at_steady}')
                 assert released_fds <= peak_fds, (released_fds, peak_fds)
-                assert exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0] == 200
+                assert exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0] == 200
 
                 print('exercising slow consumers')
                 for _ in range(SLOW_CONSUMERS):
                     connection = http.client.HTTPConnection('127.0.0.1', data_port, timeout=20)
-                    connection.request('POST', '/v1/responses', PAYLOAD, dict(headers, **{'x-test-mode': 'slow'}))
+                    connection.request('POST', '/v1/responses', REQUEST, dict(headers, **{'x-test-mode': 'slow'}))
                     response = connection.getresponse()
                     assert response.status == 200
                     opened.append((response, connection))
                 time.sleep(1.5)
-                assert exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0] == 200, \
+                assert exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0] == 200, \
                     'a slow consumer blocked the proxy'
                 for item in opened:
                     item[0].close()
@@ -673,15 +689,15 @@ def run():
                     return exchange(admin_port, 'POST', '/admin/api/session', json.dumps({'name': 'admin', 'password': 'test-admin'}).encode())[0]
 
                 auth_futures = [pool.submit(authenticate_once, index) for index in range(AUTH_PRESSURE_CLIENTS)]
-                assert exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0] == 200
+                assert exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0] == 200
                 auth_statuses = [future.result(timeout=60) for future in auth_futures]
                 assert all(status in (200, 503) for status in auth_statuses), auth_statuses
-                assert exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0] == 200
+                assert exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0] == 200
 
                 print('exercising logging saturation without stalling the proxy')
                 before_dropped = request_log_drops(metrics(admin_port, auth))
                 for _ in range(80):
-                    exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)
+                    exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)
                 rendered = metrics(admin_port, auth)
                 assert metric_value(rendered, 'tokenstream_active_http_requests') == 0, rendered
                 after_dropped = request_log_drops(rendered)
@@ -782,7 +798,7 @@ def run():
                     assert open_http_stream(small_data, small_credential, 'hold', small_opened) == SSE[:3]
                 for _ in range(NEAR_LIMIT_WEBSOCKET):
                     small_ws.append(websocket_pair(small_data, small_credential))
-                status, _, body = exchange(small_data, 'POST', '/v1/responses', PAYLOAD, small_headers)
+                status, _, body = exchange(small_data, 'POST', '/v1/responses', REQUEST, small_headers)
                 assert status == 503 and b'connection_limit_reached' in body, (status, body)
                 for item in small_opened:
                     item[0].close()
@@ -792,7 +808,7 @@ def run():
                     sock.close()
                     stream.close()
                 small_ws.clear()
-                wait_for(lambda: exchange(small_data, 'POST', '/v1/responses', PAYLOAD, small_headers)[0] == 200,
+                wait_for(lambda: exchange(small_data, 'POST', '/v1/responses', REQUEST, small_headers)[0] == 200,
                          'released permits were not reusable over real connections')
 
                 print('exercising layered admission under a wide-open global gate')
@@ -816,14 +832,14 @@ def run():
                             layered_data, provider_credential, 'hold', layered_opened) == SSE[:3]
                     before = accepted_upstream
                     status, _, body = exchange(
-                        layered_data, 'POST', '/v1/responses', PAYLOAD, provider_headers)
+                        layered_data, 'POST', '/v1/responses', REQUEST, provider_headers)
                     assert status == 503 and b'connection_limit_reached' in body, (status, body)
                     assert accepted_upstream == before, 'a refused request reached the upstream'
                     for item in layered_opened:
                         item[0].close()
                         item[1].close()
                     layered_opened.clear()
-                    wait_for(lambda: exchange(layered_data, 'POST', '/v1/responses', PAYLOAD,
+                    wait_for(lambda: exchange(layered_data, 'POST', '/v1/responses', REQUEST,
                                               provider_headers)[0] == 200,
                              'the provider layer did not release its slots')
 
@@ -860,13 +876,13 @@ def run():
 
                     # A plain request does not consume the long-lived bound: the
                     # sockets above are still holding every one of its slots.
-                    assert exchange(layered_data, 'POST', '/v1/responses', PAYLOAD,
+                    assert exchange(layered_data, 'POST', '/v1/responses', REQUEST,
                                     ws_headers)[0] == 200
                     for sock, stream in layered_ws:
                         sock.close()
                         stream.close()
                     layered_ws.clear()
-                    wait_for(lambda: exchange(layered_data, 'POST', '/v1/responses', PAYLOAD,
+                    wait_for(lambda: exchange(layered_data, 'POST', '/v1/responses', REQUEST,
                                               ws_headers)[0] == 200,
                              'the credential layers did not release their slots')
 
@@ -883,7 +899,7 @@ def run():
 
                     def burst_once():
                         return exchange(layered_data, 'POST', '/v1/responses',
-                                        PAYLOAD, rate_headers)[0]
+                                        REQUEST, rate_headers)[0]
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as burst_pool:
                         statuses = list(burst_pool.map(
@@ -919,13 +935,13 @@ def run():
                 try:
                     for _ in range(100):
                         fault_status, _, fault_body = exchange(
-                            small_data, 'POST', '/v1/responses', PAYLOAD, small_headers)
+                            small_data, 'POST', '/v1/responses', REQUEST, small_headers)
                         assert fault_status == 200, (fault_status, fault_body[:200])
                 finally:
                     repair = sqlite3.connect(small_db, timeout=5, isolation_level=None)
                     repair.execute('DROP TRIGGER request_log_write_fault')
                     repair.close()
-                assert exchange(small_data, 'POST', '/v1/responses', PAYLOAD, small_headers)[0] == 200
+                assert exchange(small_data, 'POST', '/v1/responses', REQUEST, small_headers)[0] == 200
                 assert request_log_drops(metrics(small_admin, small_auth)) > dropped_before, \
                     'the failing logging path dropped no events'
                 print('  the proxy kept serving while every log write failed')

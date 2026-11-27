@@ -298,6 +298,7 @@ async fn deploy(
                 None,
                 ApiKeyStatus::Enabled,
             )
+            .with_models(support::test_models(&sqlite, &[provider.id()]).await)
             .with_admission(credential_admission),
         )
         .await
@@ -395,7 +396,7 @@ async fn deploy(
 /// Sends one HTTP/SSE exchange and returns the status and the error envelope.
 async fn post_responses(address: SocketAddr, credential: String) -> (StatusCode, String) {
     let mut stream = TcpStream::connect(address).await.expect("connect gateway");
-    let body = r#"{"model":"opaque-to-the-gateway"}"#;
+    let body = r#"{"model":"test-model"}"#;
     stream
         .write_all(
             format!(

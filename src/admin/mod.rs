@@ -19,33 +19,30 @@ use serde::{Deserialize, Serialize};
 use crate::ControlPlaneService;
 use crate::admin::assets::{AdminAssets, PAGE_CONTENT_SECURITY_POLICY};
 use crate::config::Config;
-use crate::credential_debug::{self, DebugProvider, DebugQuery, DebugSubject, SimulatedCondition};
+use crate::credential_debug::{DebugProvider, DebugQuery, DebugSubject, SimulatedCondition};
 use crate::credentials::{
     CreateAccountRequest, CreateApiKeyRequest, CredentialService, CredentialServiceError,
-    UpdateAccountRequest, UpdateApiKeyRequest,
+    CustomModelInput, UpdateAccountRequest, UpdateApiKeyRequest,
 };
 use crate::crypto::{
     Argon2GatewaySecretVerifier, GatewaySecretVerifier, SecretCipher, SharedCipher,
 };
-use crate::debug_chat::{self, ChatRole, ChatTurn};
-use crate::model_aliases::{
-    CreateModelAliasRequest, ModelAliasService, ModelAliasServiceError, ModelAliasTargetInput,
-    UpdateModelAliasRequest,
-};
+use crate::debug_chat::{ChatRole, ChatTurn};
+use crate::provider_models::{ProviderModelService, ProviderModelServiceError};
 use url::Url;
 
 use crate::domain::{
     AccountAdminView, AccountCursor, AccountId, AccountRole, AccountStatus, ApiKeyAdminView,
-    ApiKeyCursor, ApiKeyId, ApiKeyStatus, CredentialAdmission, InvalidAdmissionBound,
-    ModelAliasAdminView, ModelAliasCursor, ModelAliasId, ProtocolType, ProviderAdminView,
-    ProviderAdmission, ProviderCursor, ProviderHealthState, ProviderId, ProviderProbe,
+    ApiKeyCursor, ApiKeyId, ApiKeyModel, ApiKeyStatus, CostRatio, CredentialAdmission,
+    InvalidAdmissionBound, ProtocolType, ProviderAdminView, ProviderAdmission, ProviderCursor,
+    ProviderHealthState, ProviderId, ProviderModelId, ProviderModelView, ProviderProbe,
     ProviderStatus, RequestLog, RequestLogCursor, SecretString, TransportType,
     validate_provider_probe,
 };
 use crate::persistence::{
     AccountListRequest, AccountRepository, ApiKeyListRequest, Database, MAX_API_KEY_PROVIDERS,
-    ModelAliasListRequest, ModelAliasRepository, ProviderListRequest, ProviderRepository,
-    RepositoryError, RequestLogQuery, RequestLogRepository,
+    ProviderListRequest, ProviderModelRepository, ProviderRepository, RepositoryError,
+    RequestLogQuery, RequestLogRepository,
 };
 use crate::providers::{
     CreateProviderRequest, ProviderService, ProviderServiceError, UpdateProviderRequest,
@@ -68,7 +65,7 @@ pub struct AdminApi<R, C, V> {
     repository: R,
     providers: Arc<ProviderService<R, C>>,
     credentials: Arc<CredentialService<R, V>>,
-    model_aliases: Arc<ModelAliasService<R>>,
+    provider_models: Arc<ProviderModelService<R>>,
     bootstrap_password_hash: Arc<Mutex<Arc<str>>>,
     body_timeout: Arc<Mutex<Duration>>,
     connection_settings: crate::ConnectionSettings,
@@ -116,7 +113,7 @@ where
         + RequestLogRepository
         + AccountRepository
         + crate::persistence::ApiKeyRepository
-        + ModelAliasRepository
+        + ProviderModelRepository
         + Clone,
     C: SecretCipher,
     V: GatewaySecretVerifier + 'static,
@@ -158,7 +155,7 @@ where
             // control-plane budget, so a burst of administration cannot consume
             // data-plane verification capacity.
             credentials: Arc::new(CredentialService::new(repository.clone(), verifier)),
-            model_aliases: Arc::new(ModelAliasService::new(repository.clone())),
+            provider_models: Arc::new(ProviderModelService::new(repository.clone())),
             repository,
             // The bootstrap name identifies the first account; the configured
             // password hash stays the operator's way back into a deployment
@@ -388,24 +385,32 @@ where
                 },
             };
         }
-        if path == "/admin/api/model-aliases" {
+        if path == "/admin/api/cost-baseline" {
             return match method {
-                Method::GET => {
-                    self.list_model_aliases(principal, request.uri().query())
-                        .await
-                }
-                Method::POST => self.create_model_alias(principal, request).await,
+                Method::GET => self.get_cost_baseline().await,
+                Method::PUT if principal.is_admin() => self.set_cost_baseline(request).await,
+                _ if !principal.is_admin() => forbidden(),
                 _ => method_not_allowed(),
             };
         }
-        if let Some(id) = model_alias_item_path(&path) {
-            let Ok(id) = ModelAliasId::try_from(id) else {
-                return invalid_input("Model alias ID must be a positive integer.");
+        if let Some((provider_id, model_id)) = provider_models_path(&path) {
+            let Ok(provider_id) = ProviderId::try_from(provider_id) else {
+                return invalid_input("Provider ID must be a positive integer.");
             };
-            return match method {
-                Method::GET => self.get_model_alias(principal, id).await,
-                Method::PATCH => self.update_model_alias(principal, id, request).await,
-                Method::DELETE => self.delete_model_alias(principal, id).await,
+            // Every account reads the allowlist to configure its own custom
+            // models. Changing it is an administrator decision.
+            return match (model_id.map(ProviderModelId::try_from), method) {
+                (Some(Err(_)), _) => invalid_input("Model ID must be a positive integer."),
+                (None, Method::GET) => self.list_provider_models(provider_id).await,
+                (_, _) if !principal.is_admin() => forbidden(),
+                (None, Method::POST) => self.create_provider_model(provider_id, request).await,
+                (Some(Ok(model_id)), Method::PATCH) => {
+                    self.update_provider_model(provider_id, model_id, request)
+                        .await
+                }
+                (Some(Ok(model_id)), Method::DELETE) => {
+                    self.delete_provider_model(provider_id, model_id).await
+                }
                 _ => method_not_allowed(),
             };
         }
@@ -763,11 +768,7 @@ where
         match self.credentials.list_api_keys(page).await {
             Ok(page) => {
                 let next_after_id = page.next_after_id().map(|cursor| cursor.get());
-                let items = page
-                    .items()
-                    .iter()
-                    .map(|key| ApiKeyAdminView::new(key.api_key(), key.bindings()))
-                    .collect();
+                let items = page.items().iter().map(ApiKeyAdminView::from).collect();
                 json_response(
                     StatusCode::OK,
                     &ApiKeyListView {
@@ -828,6 +829,9 @@ where
             Ok(admission) => admission,
             Err(_) => return invalid_input("Invalid credential configuration."),
         };
+        let Some(models) = parse_custom_models(input.models) else {
+            return invalid_input("Invalid custom model configuration.");
+        };
         match self
             .credentials
             .create_api_key(
@@ -839,7 +843,8 @@ where
                     input.expires_at,
                     status,
                 )
-                .with_admission(admission),
+                .with_admission(admission)
+                .with_models(models),
             )
             .await
         {
@@ -848,7 +853,7 @@ where
                 json_response(
                     StatusCode::CREATED,
                     &ApiKeyIssueView {
-                        api_key: ApiKeyAdminView::new(api_key.api_key(), api_key.bindings()),
+                        api_key: ApiKeyAdminView::from(&api_key),
                         api_key_secret: credential.render(),
                     },
                 )
@@ -860,10 +865,7 @@ where
     async fn get_api_key(&self, principal: Principal, id: ApiKeyId) -> Response<ApiBody> {
         match self.credentials.get_api_key(id).await {
             Ok(api_key) if self.may_reach(principal, api_key.api_key().account_id()) => {
-                json_response(
-                    StatusCode::OK,
-                    &ApiKeyAdminView::new(api_key.api_key(), api_key.bindings()),
-                )
+                json_response(StatusCode::OK, &ApiKeyAdminView::from(&api_key))
             }
             Ok(_) => forbidden(),
             Err(error) => self.credential_error(error),
@@ -935,11 +937,14 @@ where
             };
             change = change.with_admission(admission);
         }
+        if let Some(models) = input.models {
+            let Some(models) = parse_custom_models(models) else {
+                return invalid_input("Invalid custom model configuration.");
+            };
+            change = change.with_models(models);
+        }
         match self.credentials.update_api_key(id, &current, change).await {
-            Ok(api_key) => json_response(
-                StatusCode::OK,
-                &ApiKeyAdminView::new(api_key.api_key(), api_key.bindings()),
-            ),
+            Ok(api_key) => json_response(StatusCode::OK, &ApiKeyAdminView::from(&api_key)),
             Err(error) => self.credential_error(error),
         }
     }
@@ -1050,7 +1055,7 @@ where
             }
         }
 
-        let mut decision = credential_debug::evaluate(
+        let mut decision = crate::credential_debug::evaluate(
             &DebugSubject {
                 credential_enabled: owned.api_key().status() == ApiKeyStatus::Enabled,
                 expired: owned.api_key().is_expired_at(Utc::now()),
@@ -1076,10 +1081,15 @@ where
         let mut upstream_error = None;
         if let Some(message) = message
             .as_deref()
-            .filter(|_| decision.strategy == credential_debug::DebugStrategy::Forward)
+            .filter(|_| decision.strategy == crate::credential_debug::DebugStrategy::Forward)
         {
             let outcome = self
-                .forward_debug_message(decision.selected_provider_id, message, &history)
+                .forward_debug_message(
+                    decision.selected_provider_id,
+                    owned.models(),
+                    message,
+                    &history,
+                )
                 .await;
             decision.contacted_upstream = outcome.contacted;
             reply = outcome.reply;
@@ -1100,16 +1110,32 @@ where
 
     /// Forwards one admitted debug message to the already selected provider.
     ///
-    /// The upstream credential is decrypted for this call and dropped with it.
-    /// A failure here is a display-safe code, never the credential.
+    /// The message names the upstream model the credential's default custom
+    /// model maps to on that provider, as a gateway request without a model
+    /// would. The upstream credential is decrypted for this call and dropped
+    /// with it. A failure here is a display-safe code, never the credential.
     async fn forward_debug_message(
         &self,
         selected: Option<i64>,
+        models: &[ApiKeyModel],
         message: &str,
         history: &[ChatTurn],
-    ) -> debug_chat::ChatOutcome {
+    ) -> crate::debug_chat::ChatOutcome {
         let Some(provider_id) = selected.and_then(|raw| ProviderId::try_from(raw).ok()) else {
             return debug_failure("target_invalid");
+        };
+        let Some(model) = models
+            .iter()
+            .find(|model| model.is_default())
+            .and_then(|model| {
+                model
+                    .targets()
+                    .iter()
+                    .find(|target| target.provider_id() == provider_id)
+            })
+            .map(|target| target.upstream_model().to_owned())
+        else {
+            return debug_failure("model_unavailable");
         };
         let provider = match self.providers.get(provider_id).await {
             Ok(provider) => provider,
@@ -1128,10 +1154,11 @@ where
             role: ChatRole::User,
             content: message.to_owned(),
         });
-        debug_chat::complete(
+        crate::debug_chat::complete(
             provider.endpoint(),
             provider.protocol_type(),
             &key,
+            &model,
             &messages,
             Duration::from_secs(10),
             Duration::from_secs(30),
@@ -1153,7 +1180,7 @@ where
                 json_response(
                     StatusCode::OK,
                     &ApiKeyIssueView {
-                        api_key: ApiKeyAdminView::new(api_key.api_key(), api_key.bindings()),
+                        api_key: ApiKeyAdminView::from(&api_key),
                         api_key_secret: credential.render(),
                     },
                 )
@@ -1176,140 +1203,126 @@ where
         }
     }
 
-    async fn list_model_aliases(
-        &self,
-        principal: Principal,
-        query: Option<&str>,
-    ) -> Response<ApiBody> {
-        let Ok(mut page) = parse_model_alias_page(query) else {
-            return invalid_input("Invalid model alias cursor or page size.");
-        };
-        if !principal.is_admin() {
-            if page
-                .account_id()
-                .is_some_and(|id| id != principal.account_id)
-            {
-                return forbidden();
-            }
-            page = ModelAliasListRequest::new(
-                page.after_id(),
-                page.limit(),
-                Some(principal.account_id),
-            )
-            .expect("an already validated page remains valid when scoped");
-        }
-        match self.model_aliases.list(page).await {
-            Ok(page) => json_response(
+    async fn list_provider_models(&self, provider_id: ProviderId) -> Response<ApiBody> {
+        match self.provider_models.list(provider_id).await {
+            Ok(models) => json_response(
                 StatusCode::OK,
-                &ModelAliasListView {
-                    items: page.items().iter().map(ModelAliasAdminView::from).collect(),
-                    next_after_id: page.next_after_id().map(|cursor| cursor.get()),
+                &ProviderModelListView {
+                    items: models.iter().map(ProviderModelView::from).collect(),
                 },
             ),
-            Err(error) => self.model_alias_error(error),
+            Err(error) => self.provider_model_error(error),
         }
     }
 
-    async fn create_model_alias<B>(
+    async fn create_provider_model<B>(
         &self,
-        principal: Principal,
+        provider_id: ProviderId,
         request: Request<B>,
     ) -> Response<ApiBody>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let Ok(input) =
-            read_json::<_, CreateModelAliasBody>(request.into_body(), self.current_body_timeout())
-                .await
+        let Ok(input) = read_json::<_, CreateProviderModelBody>(
+            request.into_body(),
+            self.current_body_timeout(),
+        )
+        .await
         else {
-            return invalid_input("Invalid model alias configuration.");
+            return invalid_input("Invalid provider model configuration.");
         };
-        let Ok(account_id) = AccountId::try_from(input.account_id) else {
-            return invalid_input("Invalid account identifier.");
-        };
-        if !self.may_reach(principal, account_id) {
-            return forbidden();
-        }
-        let Some(targets) = parse_model_alias_targets(input.targets) else {
-            return invalid_input("Invalid model alias configuration.");
+        let Some(cost_ratio) = input.cost_ratio.parse() else {
+            return invalid_input("Invalid cost ratio.");
         };
         match self
-            .model_aliases
-            .create(CreateModelAliasRequest::new(
-                account_id, input.name, targets,
-            ))
+            .provider_models
+            .create(provider_id, &input.upstream_model, cost_ratio)
             .await
         {
-            Ok(alias) => json_response(StatusCode::CREATED, &ModelAliasAdminView::from(&alias)),
-            Err(error) => self.model_alias_error(error),
+            Ok(model) => json_response(StatusCode::CREATED, &ProviderModelView::from(&model)),
+            Err(error) => self.provider_model_error(error),
         }
     }
 
-    async fn get_model_alias(&self, principal: Principal, id: ModelAliasId) -> Response<ApiBody> {
-        match self.model_aliases.get(id).await {
-            Ok(alias) if self.may_reach(principal, alias.alias().account_id()) => {
-                json_response(StatusCode::OK, &ModelAliasAdminView::from(&alias))
-            }
-            Ok(_) => forbidden(),
-            Err(error) => self.model_alias_error(error),
-        }
-    }
-
-    async fn update_model_alias<B>(
+    async fn update_provider_model<B>(
         &self,
-        principal: Principal,
-        id: ModelAliasId,
+        provider_id: ProviderId,
+        id: ProviderModelId,
         request: Request<B>,
     ) -> Response<ApiBody>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let current = match self.model_aliases.get(id).await {
-            Ok(alias) => alias,
-            Err(error) => return self.model_alias_error(error),
-        };
-        if !self.may_reach(principal, current.alias().account_id()) {
-            return forbidden();
-        }
-        let Ok(input) =
-            read_json::<_, UpdateModelAliasBody>(request.into_body(), self.current_body_timeout())
-                .await
+        let Ok(input) = read_json::<_, UpdateProviderModelBody>(
+            request.into_body(),
+            self.current_body_timeout(),
+        )
+        .await
         else {
-            return invalid_input("Invalid model alias configuration.");
+            return invalid_input("Invalid provider model configuration.");
         };
-        let mut change = UpdateModelAliasRequest::new();
-        if let Some(name) = input.name {
-            change = change.with_name(name);
-        }
-        if let Some(targets) = input.targets {
-            let Some(targets) = parse_model_alias_targets(targets) else {
-                return invalid_input("Invalid model alias configuration.");
-            };
-            change = change.with_targets(targets);
-        }
-        match self.model_aliases.update(id, change).await {
-            Ok(alias) => json_response(StatusCode::OK, &ModelAliasAdminView::from(&alias)),
-            Err(error) => self.model_alias_error(error),
+        let cost_ratio = match input.cost_ratio.map(|ratio| ratio.parse()) {
+            Some(None) => return invalid_input("Invalid cost ratio."),
+            Some(Some(ratio)) => Some(ratio),
+            None => None,
+        };
+        match self
+            .provider_models
+            .update(provider_id, id, input.upstream_model.as_deref(), cost_ratio)
+            .await
+        {
+            Ok(model) => json_response(StatusCode::OK, &ProviderModelView::from(&model)),
+            Err(error) => self.provider_model_error(error),
         }
     }
 
-    async fn delete_model_alias(
+    async fn delete_provider_model(
         &self,
-        principal: Principal,
-        id: ModelAliasId,
+        provider_id: ProviderId,
+        id: ProviderModelId,
     ) -> Response<ApiBody> {
-        let current = match self.model_aliases.get(id).await {
-            Ok(alias) => alias,
-            Err(error) => return self.model_alias_error(error),
-        };
-        if !self.may_reach(principal, current.alias().account_id()) {
-            return forbidden();
-        }
-        match self.model_aliases.delete(id).await {
+        match self.provider_models.delete(provider_id, id).await {
             Ok(()) => empty_response(StatusCode::NO_CONTENT),
-            Err(error) => self.model_alias_error(error),
+            Err(error) => self.provider_model_error(error),
+        }
+    }
+
+    async fn get_cost_baseline(&self) -> Response<ApiBody> {
+        match self.provider_models.baseline().await {
+            Ok(baseline) => json_response(
+                StatusCode::OK,
+                &CostBaselineView {
+                    baseline: baseline.as_ref().map(ProviderModelView::from),
+                },
+            ),
+            Err(error) => self.provider_model_error(error),
+        }
+    }
+
+    async fn set_cost_baseline<B>(&self, request: Request<B>) -> Response<ApiBody>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let Ok(input) =
+            read_json::<_, CostBaselineBody>(request.into_body(), self.current_body_timeout())
+                .await
+        else {
+            return invalid_input("A provider model identifier is required.");
+        };
+        let Ok(id) = ProviderModelId::try_from(input.provider_model_id) else {
+            return invalid_input("Model ID must be a positive integer.");
+        };
+        match self.provider_models.set_baseline(id).await {
+            Ok(baseline) => json_response(
+                StatusCode::OK,
+                &CostBaselineView {
+                    baseline: Some(ProviderModelView::from(&baseline)),
+                },
+            ),
+            Err(error) => self.provider_model_error(error),
         }
     }
 
@@ -1734,7 +1747,7 @@ where
             ProviderServiceError::InUse => api_error(
                 StatusCode::CONFLICT,
                 "provider_in_use",
-                "Provider is referenced by request logs or a model alias.",
+                "Provider is referenced by a credential, request logs, or the cost baseline.",
             ),
             ProviderServiceError::Bound => api_error(
                 StatusCode::CONFLICT,
@@ -1753,46 +1766,55 @@ where
         }
     }
 
-    fn model_alias_error(&self, error: ModelAliasServiceError) -> Response<ApiBody> {
+    fn provider_model_error(&self, error: ProviderModelServiceError) -> Response<ApiBody> {
         match error {
-            ModelAliasServiceError::InvalidName | ModelAliasServiceError::InvalidTargets => {
-                invalid_input("Invalid model alias configuration.")
+            ProviderModelServiceError::InvalidUpstreamModel => {
+                invalid_input("Invalid provider model configuration.")
             }
-            ModelAliasServiceError::AccountNotFound => api_error(
-                StatusCode::NOT_FOUND,
-                "account_not_found",
-                "Account not found.",
-            ),
-            ModelAliasServiceError::AccountDisabled => invalid_input("Account is disabled."),
-            ModelAliasServiceError::ProviderNotFound => api_error(
+            ProviderModelServiceError::NoFieldsToUpdate => {
+                invalid_input("No provider model field was supplied.")
+            }
+            ProviderModelServiceError::ProviderNotFound => api_error(
                 StatusCode::NOT_FOUND,
                 "provider_not_found",
                 "Provider not found.",
             ),
-            ModelAliasServiceError::Conflict => api_error(
-                StatusCode::CONFLICT,
-                "model_alias_conflict",
-                "A model alias with this name already exists for the account.",
-            ),
-            ModelAliasServiceError::Limit => api_error(
-                StatusCode::CONFLICT,
-                "model_alias_limit",
-                "The account has reached its model alias limit.",
-            ),
-            ModelAliasServiceError::NotFound => api_error(
+            ProviderModelServiceError::NotFound => api_error(
                 StatusCode::NOT_FOUND,
-                "model_alias_not_found",
-                "Model alias not found.",
+                "provider_model_not_found",
+                "Provider model not found.",
             ),
-            ModelAliasServiceError::NoFieldsToUpdate => {
-                invalid_input("No model alias field was supplied.")
-            }
-            ModelAliasServiceError::Busy => {
+            ProviderModelServiceError::Conflict => api_error(
+                StatusCode::CONFLICT,
+                "provider_model_conflict",
+                "The provider already allows a model with this name.",
+            ),
+            ProviderModelServiceError::Limit => api_error(
+                StatusCode::CONFLICT,
+                "provider_model_limit",
+                "The provider has reached its model limit.",
+            ),
+            ProviderModelServiceError::Baseline => api_error(
+                StatusCode::CONFLICT,
+                "provider_model_baseline",
+                "The baseline model cannot be deleted, and its cost ratio is fixed at 1.",
+            ),
+            ProviderModelServiceError::InUse => api_error(
+                StatusCode::CONFLICT,
+                "provider_model_in_use",
+                "The provider model is targeted by a credential custom model.",
+            ),
+            ProviderModelServiceError::RatioOutOfRange => api_error(
+                StatusCode::CONFLICT,
+                "cost_ratio_out_of_range",
+                "Rescaling to this baseline would move a cost ratio out of range.",
+            ),
+            ProviderModelServiceError::Busy => {
                 self.metrics
                     .record_failure(ProxyFailureCategory::ResourceExhausted);
                 resource_exhausted()
             }
-            ModelAliasServiceError::Storage => internal_error(error),
+            ProviderModelServiceError::Storage => internal_error(error),
         }
     }
 
@@ -1812,6 +1834,19 @@ where
                 StatusCode::NOT_FOUND,
                 "provider_not_found",
                 "Provider not found.",
+            ),
+            CredentialServiceError::InvalidModels => {
+                invalid_input("Invalid custom model configuration.")
+            }
+            CredentialServiceError::ProviderModelNotFound => api_error(
+                StatusCode::NOT_FOUND,
+                "provider_model_not_found",
+                "Provider model not found.",
+            ),
+            CredentialServiceError::ModelTargetOutsideProviders => api_error(
+                StatusCode::BAD_REQUEST,
+                "model_target_outside_providers",
+                "A custom model targets a provider outside the credential's providers.",
             ),
             CredentialServiceError::NotOwner | CredentialServiceError::BootstrapProtected => {
                 forbidden()
@@ -1834,7 +1869,7 @@ where
             CredentialServiceError::InUse => api_error(
                 StatusCode::CONFLICT,
                 "in_use",
-                "The record is referenced by request logs or a model alias.",
+                "The record is referenced by other records.",
             ),
             CredentialServiceError::Busy => {
                 self.metrics
@@ -1895,6 +1930,20 @@ struct CreateApiKeyBody {
     max_concurrent_requests: Option<u32>,
     max_requests_per_second: Option<u32>,
     max_websockets: Option<u32>,
+    /// Caller-facing custom models. At least one is required, exactly one of
+    /// them the default.
+    #[serde(default)]
+    models: Vec<CustomModelBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomModelBody {
+    name: String,
+    #[serde(default)]
+    is_default: bool,
+    /// At most one provider model per provider.
+    provider_model_ids: Vec<i64>,
 }
 
 /// Longest chat message a debug check will accept, counted in Unicode scalars.
@@ -1940,7 +1989,7 @@ struct DebugCredentialBody {
 #[derive(Serialize)]
 struct DebugCredentialView {
     #[serde(flatten)]
-    decision: credential_debug::DebugDecision,
+    decision: crate::credential_debug::DebugDecision,
     message: Option<String>,
     reply: Option<String>,
     upstream_status: Option<u16>,
@@ -1967,10 +2016,12 @@ struct UpdateApiKeyBody {
     /// object leaves every bound unchanged, and a present one names all three,
     /// so a single edit can widen, narrow, or clear them together.
     admission: Option<CredentialAdmissionFields>,
+    /// Present replaces the whole custom model set; absent leaves it unchanged.
+    models: Option<Vec<CustomModelBody>>,
 }
 
-fn debug_failure(code: &str) -> debug_chat::ChatOutcome {
-    debug_chat::ChatOutcome {
+fn debug_failure(code: &str) -> crate::debug_chat::ChatOutcome {
+    crate::debug_chat::ChatOutcome {
         contacted: false,
         status: None,
         reply: None,
@@ -1990,26 +2041,41 @@ where
     Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
+/// A cost ratio written as a decimal string such as `"0.25"` or as a JSON number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CostRatioField {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+impl CostRatioField {
+    fn parse(&self) -> Option<CostRatio> {
+        match self {
+            Self::Text(text) => CostRatio::parse(text).ok(),
+            Self::Number(number) => CostRatio::parse(&number.to_string()).ok(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelAliasTargetBody {
-    provider_id: i64,
+struct CreateProviderModelBody {
     upstream_model: String,
+    cost_ratio: CostRatioField,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateModelAliasBody {
-    account_id: i64,
-    name: String,
-    targets: Vec<ModelAliasTargetBody>,
+struct UpdateProviderModelBody {
+    upstream_model: Option<String>,
+    cost_ratio: Option<CostRatioField>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateModelAliasBody {
-    name: Option<String>,
-    targets: Option<Vec<ModelAliasTargetBody>>,
+struct CostBaselineBody {
+    provider_model_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -2159,9 +2225,13 @@ struct ApiKeyIssueView {
 }
 
 #[derive(Serialize)]
-struct ModelAliasListView {
-    items: Vec<ModelAliasAdminView>,
-    next_after_id: Option<i64>,
+struct ProviderModelListView {
+    items: Vec<ProviderModelView>,
+}
+
+#[derive(Serialize)]
+struct CostBaselineView {
+    baseline: Option<ProviderModelView>,
 }
 
 #[derive(Serialize)]
@@ -2383,35 +2453,16 @@ fn parse_api_key_page(query: Option<&str>) -> Result<ApiKeyListRequest, ()> {
     ApiKeyListRequest::new(after_id, limit, account_id).map_err(|_| ())
 }
 
-fn parse_model_alias_page(query: Option<&str>) -> Result<ModelAliasListRequest, ()> {
-    let params = unique_query(query, &["after_id", "limit", "account_id"])?;
-    let after_id = params
-        .get("after_id")
-        .map(|value| {
-            parse_positive(value).and_then(|id| ModelAliasCursor::try_from(id).map_err(|_| ()))
-        })
-        .transpose()?;
-    let limit = params
-        .get("limit")
-        .map(|value| value.parse::<usize>().map_err(|_| ()))
-        .transpose()?
-        .unwrap_or(100);
-    let account_id = params
-        .get("account_id")
-        .map(|value| parse_positive(value).and_then(|id| AccountId::try_from(id).map_err(|_| ())))
-        .transpose()?;
-    ModelAliasListRequest::new(after_id, limit, account_id).map_err(|_| ())
-}
-
-fn parse_model_alias_targets(
-    targets: Vec<ModelAliasTargetBody>,
-) -> Option<Vec<ModelAliasTargetInput>> {
-    targets
+fn parse_custom_models(models: Vec<CustomModelBody>) -> Option<Vec<CustomModelInput>> {
+    models
         .into_iter()
-        .map(|target| {
-            ProviderId::try_from(target.provider_id)
-                .ok()
-                .map(|provider_id| ModelAliasTargetInput::new(provider_id, target.upstream_model))
+        .map(|model| {
+            let ids = model
+                .provider_model_ids
+                .into_iter()
+                .map(|id| ProviderModelId::try_from(id).ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some(CustomModelInput::new(model.name, model.is_default, ids))
         })
         .collect()
 }
@@ -2567,12 +2618,19 @@ fn api_key_item_path(path: &str) -> Option<(&str, ApiKeyAction)> {
     (!id.is_empty() && !id.contains('/')).then_some((id, action))
 }
 
-fn model_alias_item_path(path: &str) -> Option<i64> {
-    let id = path.strip_prefix("/admin/api/model-aliases/")?;
-    if id.is_empty() || id.contains('/') {
+/// Splits `/admin/api/providers/{id}/models` and `.../models/{model_id}`.
+fn provider_models_path(path: &str) -> Option<(i64, Option<i64>)> {
+    let suffix = path.strip_prefix("/admin/api/providers/")?;
+    let mut segments = suffix.split('/');
+    let provider_id = segments.next()?.parse().ok()?;
+    if segments.next()? != "models" {
         return None;
     }
-    id.parse().ok()
+    let model_id = match segments.next() {
+        None => None,
+        Some(model_id) => Some(model_id.parse().ok()?),
+    };
+    segments.next().is_none().then_some((provider_id, model_id))
 }
 
 fn parse_status(value: &str) -> Option<ProviderStatus> {

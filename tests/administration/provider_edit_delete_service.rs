@@ -65,14 +65,17 @@ async fn credential_for(
     let accounts = CredentialService::new(database.clone(), Argon2GatewaySecretVerifier::new());
     let account = bootstrap_account(&accounts).await;
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "edit".to_owned(),
-            vec![provider_id],
-            Some(provider_id),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "edit".to_owned(),
+                vec![provider_id],
+                Some(provider_id),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(support::test_models(database, &[provider_id]).await),
+        )
         .await
         .expect("issue a credential");
     (account.id(), issued.api_key().api_key().id())
@@ -201,6 +204,7 @@ async fn a_late_provider_edit_never_touches_credential_state() {
         .expect("create provider");
     let issued = support::issue_api_key(
         &accounts,
+        &database,
         bootstrap_account(&accounts).await.id(),
         vec![provider.id()],
     )

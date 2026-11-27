@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 LIMIT = 4 * 1024 * 1024
+NONEXISTENT_MODEL = '__tokenstream_nonexistent_model__'
 
 
 def configuration(path):
@@ -276,9 +277,18 @@ class Run:
                     provider = json.loads(control('/admin/api/providers', {'name': protocol, 'protocol_type': protocol,
                         'endpoint': config[endpoint_key].rstrip('/'), 'upstream_api_key': config['DEEPSEEK_API_KEY'],
                         'status': 'enabled'}, auth, expected=201)['body'])
+                    # Each upstream name is allowed and exposed under the same custom
+                    # name, so bodies reach DeepSeek unchanged. The nonexistent model
+                    # is allowed too, so its rejection comes from the upstream.
+                    models = []
+                    for upstream_model in (config['DEEPSEEK_MODEL'], NONEXISTENT_MODEL):
+                        allowed = json.loads(control(f"/admin/api/providers/{provider['id']}/models",
+                            {'upstream_model': upstream_model, 'cost_ratio': '1'}, auth, expected=201)['body'])
+                        models.append({'name': upstream_model, 'is_default': not models,
+                                       'provider_model_ids': [allowed['id']]})
                     keys[protocol] = json.loads(control('/admin/api/api-keys', {'name': protocol, 'account_id': owner,
-                        'provider_ids': [provider['id']], 'default_provider_id': provider['id'], 'status': 'enabled'},
-                        auth, expected=201)['body'])['api_key_secret']
+                        'provider_ids': [provider['id']], 'default_provider_id': provider['id'], 'status': 'enabled',
+                        'models': models}, auth, expected=201)['body'])['api_key_secret']
                 self.record('isolated gateway setup', 'PASS', 'temporary database; providers and credentials created through administration API')
                 for api, path, protocol in [('chat', '/v1/chat/completions', 'openai'), ('responses', '/v1/responses', 'openai'), ('messages', '/v1/messages', 'anthropic')]:
                     base = config['DEEPSEEK_' + protocol.upper() + '_URL']
@@ -300,17 +310,21 @@ class Run:
                                 first = result['first']
                                 self.record(label + ' ' + side, status,
                                     f"HTTP {result['status']}; bytes={len(result['body'])}; first-byte={first:.3f}s; total={result['elapsed']:.3f}s" if first is not None else f"HTTP {result['status']}; empty body")
-                    invalid = {'model': '__tokenstream_nonexistent_model__', 'messages': [{'role': 'user', 'content': 'OK'}], 'max_tokens': 1}
+                    invalid = {'model': NONEXISTENT_MODEL, 'messages': [{'role': 'user', 'content': 'OK'}], 'max_tokens': 1}
                     if api == 'responses':
-                        invalid = {'model': '__tokenstream_nonexistent_model__', 'input': 'OK'}
+                        invalid = {'model': NONEXISTENT_MODEL, 'input': 'OK'}
                     direct = self.probe(api + ' error direct', base, path, invalid, native(config['DEEPSEEK_API_KEY']))
                     proxy = self.probe(api + ' error gateway', data, path, invalid, native(keys[protocol]))
                     if direct and proxy:
                         same = compatible_error(direct, proxy)
                         self.record(api + ' upstream error compatibility', 'PASS' if same else 'FAIL',
                             f"direct HTTP {direct['status']}; gateway HTTP {proxy['status']}; stable error fields={'match' if same else 'mismatch'}; body bytes={'equal' if direct['body'] == proxy['body'] else 'different across independent calls'}")
-                for label, path, headers, expected in [('missing credential', '/v1/responses', {}, 401), ('cross-protocol route', '/v1/messages', {'Authorization': 'Bearer ' + keys['openai']}, 404)]:
-                    result = exchange(data, path, {}, headers)
+                openai_key = {'Authorization': 'Bearer ' + keys['openai']}
+                for label, path, body, headers, expected in [
+                        ('missing credential', '/v1/responses', {}, {}, 401),
+                        ('cross-protocol route', '/v1/messages', {}, openai_key, 404),
+                        ('unconfigured model', '/v1/responses', {'model': 'unconfigured', 'input': 'OK'}, openai_key, 400)]:
+                    result = exchange(data, path, body, headers)
                     self.record(label, 'PASS' if result['status'] == expected else 'FAIL', f"HTTP {result['status']}; expected {expected}")
             finally:
                 if proc.poll() is None:

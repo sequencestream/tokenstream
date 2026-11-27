@@ -203,8 +203,8 @@ pub enum ProviderServiceError {
     Conflict,
     /// No provider exists for the given identifier.
     NotFound,
-    /// The provider is referenced by request logs or a model alias and cannot
-    /// be deleted.
+    /// The provider is referenced by a credential, request logs, or the cost
+    /// baseline and cannot be deleted.
     InUse,
     /// The provider is bound to a credential and cannot be deleted.
     Bound,
@@ -226,7 +226,9 @@ impl fmt::Display for ProviderServiceError {
             Self::Cipher => "upstream credential encryption failed",
             Self::Conflict => "provider conflicts with existing data",
             Self::NotFound => "provider was not found",
-            Self::InUse => "provider is referenced by request logs or a model alias",
+            Self::InUse => {
+                "provider is referenced by a credential, request logs, or the cost baseline"
+            }
             Self::Bound => "provider is bound to a credential",
             Self::NoFieldsToUpdate => "the edit named no writable field",
             Self::Storage => "provider could not be persisted",
@@ -631,10 +633,11 @@ where
         self.get(id).await
     }
 
-    /// Deletes a provider that no request log references.
+    /// Deletes an unreferenced provider together with the models it allows.
     ///
-    /// A referenced provider is refused with [`ProviderServiceError::InUse`] so
-    /// the administrator can disable it instead.
+    /// A provider that a credential, request logs, or the cost baseline
+    /// references is refused with [`ProviderServiceError::InUse`] so the
+    /// administrator can disable it instead.
     pub async fn delete(&self, id: ProviderId) -> Result<(), ProviderServiceError> {
         self.repository
             .delete(id)

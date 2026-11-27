@@ -9,12 +9,12 @@ use url::Url;
 
 use crate::domain::{
     Account, AccountCursor, AccountId, AccountRole, AccountStatus, AdmissionBound, ApiKey,
-    ApiKeyBinding, ApiKeyCursor, ApiKeyId, ApiKeyStatus, ApiKeyWithBindings, CredentialAdmission,
-    EmptyOpaqueValueError, GatewayKeyId, MAX_ADMISSION_BOUND, ModelAlias, ModelAliasCursor,
-    ModelAliasId, ModelAliasTable, ModelAliasTarget, ModelAliasWithTargets, PasswordHash,
-    PositiveValueError, ProtocolType, Provider, ProviderAdmission, ProviderCursor,
-    ProviderHealthState, ProviderId, ProviderProbe, ProviderStatus, RequestId, RequestLog,
-    RequestLogCursor, RequestLogId, SecretCiphertext, TransportType, validate_provider_probe,
+    ApiKeyBinding, ApiKeyCursor, ApiKeyId, ApiKeyModel, ApiKeyModelTarget, ApiKeyStatus,
+    ApiKeyWithBindings, CostRatio, CredentialAdmission, EmptyOpaqueValueError, GatewayKeyId,
+    MAX_ADMISSION_BOUND, ModelTable, PasswordHash, PositiveValueError, ProtocolType, Provider,
+    ProviderAdmission, ProviderCursor, ProviderHealthState, ProviderId, ProviderModel,
+    ProviderModelId, ProviderProbe, ProviderStatus, RequestId, RequestLog, RequestLogCursor,
+    RequestLogId, SecretCiphertext, TransportType, validate_provider_probe,
 };
 
 pub mod postgres;
@@ -28,21 +28,22 @@ pub const MAX_PROVIDER_PAGE_SIZE: usize = 100;
 pub const MAX_REQUEST_LOG_PAGE_SIZE: usize = 100;
 pub const MAX_ACCOUNT_PAGE_SIZE: usize = 100;
 pub const MAX_API_KEY_PAGE_SIZE: usize = 100;
-pub const MAX_MODEL_ALIAS_PAGE_SIZE: usize = 100;
 
 /// Largest number of providers one credential may be bound to.
 ///
 /// The bound keeps provider resolution off an unbounded scan: a request that
 /// must pick one provider out of an allowed set reads at most this many rows.
 pub const MAX_API_KEY_PROVIDERS: usize = 32;
-pub const MAX_MODEL_ALIAS_TARGETS: usize = 32;
 
-/// Largest number of aliases one account may own.
+/// Largest number of custom models one credential may hold.
 ///
-/// The cap is the bound on the table frozen into a request snapshot. A create
+/// The cap is the bound on the table frozen into a request snapshot. A write
 /// past it fails, and a read that finds more than this fails closed instead of
 /// dropping names.
-pub const MAX_MODEL_ALIASES_PER_ACCOUNT: usize = 100;
+pub const MAX_API_KEY_MODELS: usize = 100;
+
+/// Largest number of models one provider may allow.
+pub const MAX_PROVIDER_MODELS: usize = 200;
 
 /// Longest a storage operation waits for a pooled connection before failing closed.
 ///
@@ -91,6 +92,18 @@ pub(crate) async fn timed<T>(
     match tokio::time::timeout(deadline, fut).await {
         Ok(result) => result,
         Err(_) => Err(sqlx::Error::PoolTimedOut),
+    }
+}
+
+/// Bounds a whole multi-statement operation, such as a check-then-write
+/// transaction, by one deadline. Dropping an unfinished transaction rolls it back.
+pub(crate) async fn within<T>(
+    deadline: Duration,
+    fut: impl Future<Output = Result<T, RepositoryError>>,
+) -> Result<T, RepositoryError> {
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(RepositoryError::Timeout),
     }
 }
 
@@ -354,6 +367,7 @@ pub struct NewApiKey {
     expires_at: Option<DateTime<Utc>>,
     provider_ids: Vec<ProviderId>,
     admission: CredentialAdmission,
+    models: Vec<NewApiKeyModel>,
     created_at: DateTime<Utc>,
 }
 
@@ -380,6 +394,7 @@ impl NewApiKey {
             expires_at,
             provider_ids,
             admission: CredentialAdmission::default(),
+            models: Vec::new(),
             created_at,
         }
     }
@@ -388,6 +403,16 @@ impl NewApiKey {
     pub fn with_admission(mut self, admission: CredentialAdmission) -> Self {
         self.admission = admission;
         self
+    }
+
+    /// Attaches the custom models written with the credential.
+    pub fn with_models(mut self, models: Vec<NewApiKeyModel>) -> Self {
+        self.models = models;
+        self
+    }
+
+    pub fn models(&self) -> &[NewApiKeyModel] {
+        &self.models
     }
 
     pub fn account_id(&self) -> AccountId {
@@ -431,6 +456,7 @@ pub struct ApiKeyUpdate {
     provider_ids: Option<Vec<ProviderId>>,
     default_provider_id: Option<Option<ProviderId>>,
     admission: Option<CredentialAdmission>,
+    models: Option<Vec<NewApiKeyModel>>,
 }
 
 impl ApiKeyUpdate {
@@ -470,6 +496,12 @@ impl ApiKeyUpdate {
         self
     }
 
+    /// Replaces the whole custom model set.
+    pub fn with_models(mut self, models: Vec<NewApiKeyModel>) -> Self {
+        self.models = Some(models);
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.name.is_none()
             && self.status.is_none()
@@ -477,6 +509,7 @@ impl ApiKeyUpdate {
             && self.provider_ids.is_none()
             && self.default_provider_id.is_none()
             && self.admission.is_none()
+            && self.models.is_none()
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -502,41 +535,85 @@ impl ApiKeyUpdate {
     pub fn admission(&self) -> Option<CredentialAdmission> {
         self.admission
     }
+
+    pub fn models(&self) -> Option<&[NewApiKeyModel]> {
+        self.models.as_deref()
+    }
 }
 
+/// One custom model to store on a credential.
+///
+/// Each target names a provider and the provider model it resolves to there.
+/// The store checks, under the same transaction as the write, that every
+/// provider model still exists on that provider and that every target
+/// provider is one of the credential's providers.
 #[derive(Clone, Debug)]
-pub struct NewModelAlias {
-    account_id: AccountId,
+pub struct NewApiKeyModel {
     name: String,
-    targets: Vec<(ProviderId, String)>,
-    created_at: DateTime<Utc>,
+    is_default: bool,
+    targets: Vec<(ProviderId, ProviderModelId)>,
 }
 
-impl NewModelAlias {
+impl NewApiKeyModel {
     pub fn new(
-        account_id: AccountId,
         name: String,
-        targets: Vec<(ProviderId, String)>,
-        created_at: DateTime<Utc>,
+        is_default: bool,
+        targets: Vec<(ProviderId, ProviderModelId)>,
     ) -> Self {
         Self {
-            account_id,
             name,
+            is_default,
             targets,
-            created_at,
         }
-    }
-
-    pub fn account_id(&self) -> AccountId {
-        self.account_id
     }
 
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn targets(&self) -> &[(ProviderId, String)] {
+    pub fn is_default(&self) -> bool {
+        self.is_default
+    }
+
+    pub fn targets(&self) -> &[(ProviderId, ProviderModelId)] {
         &self.targets
+    }
+}
+
+/// A new model a provider allows.
+#[derive(Clone, Debug)]
+pub struct NewProviderModel {
+    provider_id: ProviderId,
+    upstream_model: String,
+    cost_ratio: CostRatio,
+    created_at: DateTime<Utc>,
+}
+
+impl NewProviderModel {
+    pub fn new(
+        provider_id: ProviderId,
+        upstream_model: String,
+        cost_ratio: CostRatio,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            provider_id,
+            upstream_model,
+            cost_ratio,
+            created_at,
+        }
+    }
+
+    pub fn provider_id(&self) -> ProviderId {
+        self.provider_id
+    }
+
+    pub fn upstream_model(&self) -> &str {
+        &self.upstream_model
+    }
+
+    pub fn cost_ratio(&self) -> CostRatio {
+        self.cost_ratio
     }
 
     pub fn created_at(&self) -> DateTime<Utc> {
@@ -544,37 +621,47 @@ impl NewModelAlias {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ModelAliasUpdate {
-    name: Option<String>,
-    targets: Option<Vec<(ProviderId, String)>>,
+/// A field-scoped provider model change set.
+#[derive(Clone, Debug)]
+pub struct ProviderModelUpdate {
+    upstream_model: Option<String>,
+    cost_ratio: Option<CostRatio>,
+    updated_at: DateTime<Utc>,
 }
 
-impl ModelAliasUpdate {
-    pub fn new() -> Self {
-        Self::default()
+impl ProviderModelUpdate {
+    pub fn new(updated_at: DateTime<Utc>) -> Self {
+        Self {
+            upstream_model: None,
+            cost_ratio: None,
+            updated_at,
+        }
     }
 
-    pub fn with_name(mut self, name: String) -> Self {
-        self.name = Some(name);
+    pub fn with_upstream_model(mut self, upstream_model: String) -> Self {
+        self.upstream_model = Some(upstream_model);
         self
     }
 
-    pub fn with_targets(mut self, targets: Vec<(ProviderId, String)>) -> Self {
-        self.targets = Some(targets);
+    pub fn with_cost_ratio(mut self, cost_ratio: CostRatio) -> Self {
+        self.cost_ratio = Some(cost_ratio);
         self
     }
 
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.targets.is_none()
+        self.upstream_model.is_none() && self.cost_ratio.is_none()
     }
 
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+    pub fn upstream_model(&self) -> Option<&str> {
+        self.upstream_model.as_deref()
     }
 
-    pub fn targets(&self) -> Option<&[(ProviderId, String)]> {
-        self.targets.as_deref()
+    pub fn cost_ratio(&self) -> Option<CostRatio> {
+        self.cost_ratio
+    }
+
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
     }
 }
 
@@ -729,13 +816,6 @@ pub struct ApiKeyListRequest {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModelAliasListRequest {
-    after_id: Option<ModelAliasCursor>,
-    limit: usize,
-    account_id: Option<AccountId>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountListRequestError {
     InvalidLimit,
 }
@@ -744,20 +824,6 @@ pub enum AccountListRequestError {
 pub enum ApiKeyListRequestError {
     InvalidLimit,
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModelAliasListRequestError;
-
-impl fmt::Display for ModelAliasListRequestError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "model alias page size must be between 1 and {MAX_MODEL_ALIAS_PAGE_SIZE}"
-        )
-    }
-}
-
-impl Error for ModelAliasListRequestError {}
 
 impl fmt::Display for AccountListRequestError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -830,35 +896,6 @@ impl ApiKeyListRequest {
     }
 }
 
-impl ModelAliasListRequest {
-    pub fn new(
-        after_id: Option<ModelAliasCursor>,
-        limit: usize,
-        account_id: Option<AccountId>,
-    ) -> Result<Self, ModelAliasListRequestError> {
-        if !(1..=MAX_MODEL_ALIAS_PAGE_SIZE).contains(&limit) {
-            return Err(ModelAliasListRequestError);
-        }
-        Ok(Self {
-            after_id,
-            limit,
-            account_id,
-        })
-    }
-
-    pub fn after_id(self) -> Option<ModelAliasCursor> {
-        self.after_id
-    }
-
-    pub fn limit(self) -> usize {
-        self.limit
-    }
-
-    pub fn account_id(self) -> Option<AccountId> {
-        self.account_id
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct AccountPage {
     items: Vec<Account>,
@@ -891,34 +928,6 @@ impl AccountPage {
 pub struct ApiKeyPage {
     items: Vec<ApiKeyWithBindings>,
     has_more: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct ModelAliasPage {
-    items: Vec<ModelAliasWithTargets>,
-    has_more: bool,
-}
-
-impl ModelAliasPage {
-    pub(crate) fn new(items: Vec<ModelAliasWithTargets>, has_more: bool) -> Self {
-        Self { items, has_more }
-    }
-
-    pub fn items(&self) -> &[ModelAliasWithTargets] {
-        &self.items
-    }
-
-    pub fn has_more(&self) -> bool {
-        self.has_more
-    }
-
-    pub fn next_after_id(&self) -> Option<ModelAliasCursor> {
-        self.items
-            .last()
-            .map(|value| ModelAliasCursor::try_from(value.alias().id().get()))
-            .transpose()
-            .expect("stored model alias IDs are positive")
-    }
 }
 
 impl ApiKeyPage {
@@ -1218,8 +1227,10 @@ impl ProviderPage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepositoryError {
     Conflict,
+    /// A provider referenced by request logs, a custom model, or the cost
+    /// baseline cannot be deleted.
     ProviderInUse,
-    /// An account or credential referenced by request logs or a model alias
+    /// An account, credential, or provider model that other records reference
     /// cannot be deleted.
     InUse,
     /// A provider named by a credential binding cannot be deleted.
@@ -1228,8 +1239,14 @@ pub enum RepositoryError {
     /// A partial update named no writable field, so no statement was issued.
     NoFieldsToUpdate,
     InvalidStoredData,
-    /// An account already holds the maximum number of model aliases.
+    /// A configured item limit has been reached.
     Limit,
+    /// The record is the cost baseline, which cannot be removed or re-rated.
+    Baseline,
+    /// A custom model targets a provider outside the credential's providers.
+    ModelTargetUnbound,
+    /// Rescaling to a new baseline would move a ratio out of range.
+    RatioOutOfRange,
     Storage,
     /// A pooled connection could not be acquired, or a query or transaction
     /// exceeded its execution deadline.
@@ -1261,13 +1278,18 @@ impl fmt::Display for RepositoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::Conflict => "record conflicts with existing data",
-            Self::ProviderInUse => "provider is referenced by request logs or a model alias",
-            Self::InUse => "record is referenced by request logs or a model alias",
+            Self::ProviderInUse => {
+                "provider is referenced by a credential, request logs, or the cost baseline"
+            }
+            Self::InUse => "record is referenced by other records",
             Self::ProviderBound => "provider is bound to a credential",
             Self::NotFound => "referenced record was not found",
             Self::NoFieldsToUpdate => "the change set named no writable field",
             Self::InvalidStoredData => "stored data is invalid",
-            Self::Limit => "the account alias limit has been reached",
+            Self::Limit => "a configured item limit has been reached",
+            Self::Baseline => "record is the cost baseline",
+            Self::ModelTargetUnbound => "a custom model targets a provider outside the credential",
+            Self::RatioOutOfRange => "rescaling would move a cost ratio out of range",
             Self::Storage => "storage operation failed",
             Self::Timeout => "storage operation timed out",
         };
@@ -1313,7 +1335,7 @@ pub struct GatewayConfiguration {
     pub credential: ApiKeyWithBindings,
     pub account: Option<Account>,
     pub provider: Option<Provider>,
-    pub aliases: ModelAliasTable,
+    pub models: ModelTable,
 }
 
 impl GatewayConfiguration {
@@ -1457,42 +1479,44 @@ pub trait ApiKeyRepository: Send + Sync {
     async fn delete(&self, id: ApiKeyId) -> Result<(), RepositoryError>;
 }
 
+/// Provider model allowlists and the global cost baseline.
 #[allow(async_fn_in_trait)]
-pub trait ModelAliasRepository: Send + Sync {
-    async fn find_model_alias_by_id(
+pub trait ProviderModelRepository: Send + Sync {
+    /// One provider's models in their stored order, bounded by [`MAX_PROVIDER_MODELS`].
+    async fn list_provider_models(
         &self,
-        id: ModelAliasId,
-    ) -> Result<Option<ModelAliasWithTargets>, RepositoryError>;
-
-    async fn list_model_aliases(
-        &self,
-        request: ModelAliasListRequest,
-    ) -> Result<ModelAliasPage, RepositoryError>;
-
-    async fn create_model_alias(
-        &self,
-        alias: NewModelAlias,
-    ) -> Result<ModelAliasWithTargets, RepositoryError>;
-
-    async fn update_model_alias(
-        &self,
-        id: ModelAliasId,
-        update: ModelAliasUpdate,
-    ) -> Result<ModelAliasWithTargets, RepositoryError>;
-
-    async fn delete_model_alias(&self, id: ModelAliasId) -> Result<(), RepositoryError>;
-
-    /// Loads the alias names that matter for one account and one provider.
-    ///
-    /// Each row is the caller-facing name and, when this provider has a target,
-    /// that target's upstream model name. A name with no target for this
-    /// provider comes back without an upstream model. The result is bounded by
-    /// [`MAX_MODEL_ALIASES_PER_ACCOUNT`]; a larger stored set fails closed.
-    async fn model_alias_table(
-        &self,
-        account_id: AccountId,
         provider_id: ProviderId,
-    ) -> Result<ModelAliasTable, RepositoryError>;
+    ) -> Result<Vec<ProviderModel>, RepositoryError>;
+
+    /// The named models that exist, in no particular order.
+    async fn find_provider_models(
+        &self,
+        ids: &[ProviderModelId],
+    ) -> Result<Vec<ProviderModel>, RepositoryError>;
+
+    /// Appends a model to an existing provider.
+    async fn create_provider_model(
+        &self,
+        model: NewProviderModel,
+    ) -> Result<ProviderModel, RepositoryError>;
+
+    async fn update_provider_model(
+        &self,
+        id: ProviderModelId,
+        update: ProviderModelUpdate,
+    ) -> Result<ProviderModel, RepositoryError>;
+
+    /// Deletes a model that is neither the baseline nor a custom model target.
+    async fn delete_provider_model(&self, id: ProviderModelId) -> Result<(), RepositoryError>;
+
+    async fn baseline_model(&self) -> Result<Option<ProviderModel>, RepositoryError>;
+
+    /// Makes `id` the baseline and rescales every ratio against it at once.
+    async fn set_baseline_model(
+        &self,
+        id: ProviderModelId,
+        updated_at: DateTime<Utc>,
+    ) -> Result<ProviderModel, RepositoryError>;
 }
 
 #[allow(async_fn_in_trait)]
@@ -1699,63 +1723,70 @@ impl ApiKeyRepository for Database {
     }
 }
 
-impl ModelAliasRepository for Database {
-    async fn find_model_alias_by_id(
+impl ProviderModelRepository for Database {
+    async fn list_provider_models(
         &self,
-        id: ModelAliasId,
-    ) -> Result<Option<ModelAliasWithTargets>, RepositoryError> {
-        match self {
-            Self::Sqlite(database) => database.find_model_alias_by_id(id).await,
-            Self::Postgres(database) => database.find_model_alias_by_id(id).await,
-        }
-    }
-
-    async fn list_model_aliases(
-        &self,
-        request: ModelAliasListRequest,
-    ) -> Result<ModelAliasPage, RepositoryError> {
-        match self {
-            Self::Sqlite(database) => database.list_model_aliases(request).await,
-            Self::Postgres(database) => database.list_model_aliases(request).await,
-        }
-    }
-
-    async fn create_model_alias(
-        &self,
-        alias: NewModelAlias,
-    ) -> Result<ModelAliasWithTargets, RepositoryError> {
-        match self {
-            Self::Sqlite(database) => database.create_model_alias(alias).await,
-            Self::Postgres(database) => database.create_model_alias(alias).await,
-        }
-    }
-
-    async fn update_model_alias(
-        &self,
-        id: ModelAliasId,
-        update: ModelAliasUpdate,
-    ) -> Result<ModelAliasWithTargets, RepositoryError> {
-        match self {
-            Self::Sqlite(database) => database.update_model_alias(id, update).await,
-            Self::Postgres(database) => database.update_model_alias(id, update).await,
-        }
-    }
-
-    async fn delete_model_alias(&self, id: ModelAliasId) -> Result<(), RepositoryError> {
-        match self {
-            Self::Sqlite(database) => database.delete_model_alias(id).await,
-            Self::Postgres(database) => database.delete_model_alias(id).await,
-        }
-    }
-
-    async fn model_alias_table(
-        &self,
-        account_id: AccountId,
         provider_id: ProviderId,
-    ) -> Result<ModelAliasTable, RepositoryError> {
+    ) -> Result<Vec<ProviderModel>, RepositoryError> {
         match self {
-            Self::Sqlite(database) => database.model_alias_table(account_id, provider_id).await,
-            Self::Postgres(database) => database.model_alias_table(account_id, provider_id).await,
+            Self::Sqlite(database) => database.list_provider_models(provider_id).await,
+            Self::Postgres(database) => database.list_provider_models(provider_id).await,
+        }
+    }
+
+    async fn find_provider_models(
+        &self,
+        ids: &[ProviderModelId],
+    ) -> Result<Vec<ProviderModel>, RepositoryError> {
+        match self {
+            Self::Sqlite(database) => database.find_provider_models(ids).await,
+            Self::Postgres(database) => database.find_provider_models(ids).await,
+        }
+    }
+
+    async fn create_provider_model(
+        &self,
+        model: NewProviderModel,
+    ) -> Result<ProviderModel, RepositoryError> {
+        match self {
+            Self::Sqlite(database) => database.create_provider_model(model).await,
+            Self::Postgres(database) => database.create_provider_model(model).await,
+        }
+    }
+
+    async fn update_provider_model(
+        &self,
+        id: ProviderModelId,
+        update: ProviderModelUpdate,
+    ) -> Result<ProviderModel, RepositoryError> {
+        match self {
+            Self::Sqlite(database) => database.update_provider_model(id, update).await,
+            Self::Postgres(database) => database.update_provider_model(id, update).await,
+        }
+    }
+
+    async fn delete_provider_model(&self, id: ProviderModelId) -> Result<(), RepositoryError> {
+        match self {
+            Self::Sqlite(database) => database.delete_provider_model(id).await,
+            Self::Postgres(database) => database.delete_provider_model(id).await,
+        }
+    }
+
+    async fn baseline_model(&self) -> Result<Option<ProviderModel>, RepositoryError> {
+        match self {
+            Self::Sqlite(database) => database.baseline_model().await,
+            Self::Postgres(database) => database.baseline_model().await,
+        }
+    }
+
+    async fn set_baseline_model(
+        &self,
+        id: ProviderModelId,
+        updated_at: DateTime<Utc>,
+    ) -> Result<ProviderModel, RepositoryError> {
+        match self {
+            Self::Sqlite(database) => database.set_baseline_model(id, updated_at).await,
+            Self::Postgres(database) => database.set_baseline_model(id, updated_at).await,
         }
     }
 }
@@ -2038,74 +2069,7 @@ impl ApiKeyRow {
 pub(crate) struct ApiKeyBindingRow {
     pub(crate) api_key_id: i64,
     pub(crate) provider_id: i64,
-    pub(crate) position: i64,
-}
-
-#[derive(FromRow)]
-pub(crate) struct ModelAliasRow {
-    pub(crate) id: i64,
-    pub(crate) account_id: i64,
-    pub(crate) name: String,
-    pub(crate) created_at: i64,
-}
-
-impl ModelAliasRow {
-    pub(crate) fn into_alias(self) -> Result<ModelAlias, RepositoryError> {
-        Ok(ModelAlias::new(
-            ModelAliasId::try_from(self.id).map_err(invalid_positive_value)?,
-            AccountId::try_from(self.account_id).map_err(invalid_positive_value)?,
-            self.name,
-            time::from_epoch_micros(self.created_at)?,
-        ))
-    }
-}
-
-#[derive(FromRow)]
-pub(crate) struct ModelAliasTargetRow {
-    pub(crate) provider_id: i64,
-    pub(crate) upstream_model: String,
-    pub(crate) position: i64,
-}
-
-#[derive(FromRow)]
-pub(crate) struct AliasResolutionRow {
-    pub(crate) name: String,
-    pub(crate) upstream_model: Option<String>,
-}
-
-/// Builds the frozen alias table for one provider from a bounded read.
-///
-/// More rows than the account cap means the stored set escaped the write limit,
-/// so the read fails closed instead of silently dropping names. An empty
-/// upstream model is stored data this process would not have written.
-pub(crate) fn model_alias_table_from_rows(
-    rows: Vec<AliasResolutionRow>,
-) -> Result<ModelAliasTable, RepositoryError> {
-    if rows.len() > MAX_MODEL_ALIASES_PER_ACCOUNT {
-        return Err(RepositoryError::Limit);
-    }
-    let mut table = ModelAliasTable::default();
-    for row in rows {
-        match row.upstream_model {
-            Some(upstream) if !upstream.is_empty() => table.insert_available(row.name, upstream),
-            Some(_) => return Err(RepositoryError::InvalidStoredData),
-            None => table.insert_unavailable(row.name),
-        }
-    }
-    Ok(table)
-}
-
-impl ModelAliasTargetRow {
-    pub(crate) fn into_target(self) -> Result<ModelAliasTarget, RepositoryError> {
-        if self.position < 0 {
-            return Err(RepositoryError::InvalidStoredData);
-        }
-        Ok(ModelAliasTarget::new(
-            ProviderId::try_from(self.provider_id).map_err(invalid_positive_value)?,
-            self.upstream_model,
-            self.position,
-        ))
-    }
+    pub(crate) order_seq: i64,
 }
 
 impl ApiKeyBindingRow {
@@ -2113,9 +2077,122 @@ impl ApiKeyBindingRow {
         Ok(ApiKeyBinding {
             api_key_id: ApiKeyId::try_from(self.api_key_id).map_err(invalid_positive_value)?,
             provider_id: ProviderId::try_from(self.provider_id).map_err(invalid_positive_value)?,
-            position: self.position,
+            order_seq: self.order_seq,
         })
     }
+}
+
+pub(crate) const PROVIDER_MODEL_COLUMNS: &str = "id, provider_id, upstream_model, cost_ratio_ppm, is_baseline, order_seq, created_at, updated_at";
+
+#[derive(FromRow)]
+pub(crate) struct ProviderModelRow {
+    pub(crate) id: i64,
+    pub(crate) provider_id: i64,
+    pub(crate) upstream_model: String,
+    pub(crate) cost_ratio_ppm: i64,
+    pub(crate) is_baseline: bool,
+    pub(crate) order_seq: i64,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+impl ProviderModelRow {
+    pub(crate) fn into_model(self) -> Result<ProviderModel, RepositoryError> {
+        if self.upstream_model.is_empty() {
+            return Err(RepositoryError::InvalidStoredData);
+        }
+        Ok(ProviderModel::new(
+            ProviderModelId::try_from(self.id).map_err(invalid_positive_value)?,
+            ProviderId::try_from(self.provider_id).map_err(invalid_positive_value)?,
+            self.upstream_model,
+            CostRatio::from_ppm(self.cost_ratio_ppm)
+                .map_err(|_| RepositoryError::InvalidStoredData)?,
+            self.is_baseline,
+            self.order_seq,
+            time::from_epoch_micros(self.created_at)?,
+            time::from_epoch_micros(self.updated_at)?,
+        ))
+    }
+}
+
+/// One custom model joined with one of its targets, when it has any.
+#[derive(FromRow)]
+pub(crate) struct ApiKeyModelRow {
+    pub(crate) model_id: i64,
+    pub(crate) name: String,
+    pub(crate) is_default: bool,
+    pub(crate) provider_id: Option<i64>,
+    pub(crate) provider_model_id: Option<i64>,
+    pub(crate) upstream_model: Option<String>,
+}
+
+/// Groups rows ordered by custom model, then target, into custom models.
+pub(crate) fn api_key_models_from_rows(
+    rows: Vec<ApiKeyModelRow>,
+) -> Result<Vec<ApiKeyModel>, RepositoryError> {
+    let mut models: Vec<(i64, String, bool, Vec<ApiKeyModelTarget>)> = Vec::new();
+    for row in rows {
+        if models.last().is_none_or(|last| last.0 != row.model_id) {
+            models.push((row.model_id, row.name, row.is_default, Vec::new()));
+        }
+        let target = match (row.provider_id, row.provider_model_id, row.upstream_model) {
+            (None, None, None) => None,
+            (Some(provider_id), Some(provider_model_id), Some(upstream_model)) => {
+                Some(ApiKeyModelTarget::new(
+                    ProviderId::try_from(provider_id).map_err(invalid_positive_value)?,
+                    ProviderModelId::try_from(provider_model_id).map_err(invalid_positive_value)?,
+                    upstream_model,
+                ))
+            }
+            _ => return Err(RepositoryError::InvalidStoredData),
+        };
+        if let (Some(target), Some(last)) = (target, models.last_mut()) {
+            last.3.push(target);
+        }
+    }
+    Ok(models
+        .into_iter()
+        .map(|(_, name, is_default, targets)| ApiKeyModel::new(name, is_default, targets))
+        .collect())
+}
+
+/// One custom model name and its upstream model on the selected provider.
+#[derive(FromRow)]
+pub(crate) struct ModelResolutionRow {
+    pub(crate) name: String,
+    pub(crate) is_default: bool,
+    pub(crate) upstream_model: Option<String>,
+}
+
+/// Builds the frozen model table for one provider from a bounded read.
+///
+/// More rows than the credential cap means the stored set escaped the write
+/// limit, so the read fails closed instead of silently dropping names. An empty
+/// upstream model is stored data this process would not have written.
+pub(crate) fn model_table_from_rows(
+    rows: Vec<ModelResolutionRow>,
+) -> Result<ModelTable, RepositoryError> {
+    if rows.len() > MAX_API_KEY_MODELS {
+        return Err(RepositoryError::Limit);
+    }
+    let mut table = ModelTable::default();
+    for row in rows {
+        if row.upstream_model.as_deref() == Some("") {
+            return Err(RepositoryError::InvalidStoredData);
+        }
+        table.insert(row.name, row.upstream_model, row.is_default);
+    }
+    Ok(table)
+}
+
+/// Whether every custom model target names one of `provider_ids`.
+pub(crate) fn targets_within(models: &[NewApiKeyModel], provider_ids: &[ProviderId]) -> bool {
+    models.iter().all(|model| {
+        model
+            .targets()
+            .iter()
+            .all(|(provider_id, _)| provider_ids.contains(provider_id))
+    })
 }
 
 #[derive(FromRow)]
@@ -2296,15 +2373,13 @@ mod diagnostic_tests {
 
     #[test]
     fn repository_sql_call_sites_keep_read_write_and_transaction_classification() {
-        for (backend, source, alias_placeholder) in [
+        for (backend, source, placeholder) in [
             ("sqlite", include_str!("sqlite.rs"), "?"),
             ("postgresql", include_str!("postgres.rs"), "$1"),
         ] {
             assert_next_mapper(
                 source,
-                &format!(
-                    "SELECT id, account_id, name, created_at FROM ts_model_alias WHERE id = {alias_placeholder}"
-                ),
+                &format!("FROM ts_provider_model WHERE provider_id = {placeholder}"),
                 "map_read_error",
             );
             assert_next_mapper(

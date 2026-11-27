@@ -24,6 +24,13 @@ function key(overrides: Partial<ApiKey> = {}): ApiKey {
     max_concurrent_requests: 10,
     max_requests_per_second: null,
     max_websockets: 5,
+    models: [
+      {
+        name: 'coding',
+        is_default: true,
+        targets: [{ provider_id: 2, provider_model_id: 21, upstream_model: 'gpt-5.2-codex' }],
+      },
+    ],
     created_at: '2026-09-01T00:00:00Z',
     ...overrides,
   }
@@ -39,6 +46,7 @@ test('a stored credential reads back into a draft with its own order and bounds'
   // An absent bound is unbounded, which the page shows as an empty field.
   assert.equal(draft.bounds.max_requests_per_second, '')
   assert.equal(draft.bounds.max_websockets, '5')
+  assert.deepEqual(draft.models, [{ name: 'coding', is_default: true, targets: { 2: 21 } }])
 })
 
 test('the draft copies the provider order instead of sharing it with the list', () => {
@@ -144,16 +152,19 @@ test('one change set carries the whole edit, including a cleared default', () =>
   const draft = editDraftFor(key())
   draft.name = '  edited  '
   draft.status = 'disabled'
-  const change = changeSetFor(draft, null, {
-    max_concurrent_requests: 2,
-    max_requests_per_second: null,
-    max_websockets: null,
-  })
+  const models = [{ name: 'coding', is_default: true, provider_model_ids: [21] }]
+  const change = changeSetFor(
+    draft,
+    null,
+    { max_concurrent_requests: 2, max_requests_per_second: null, max_websockets: null },
+    models,
+  )
   assert.equal(change.name, 'edited')
   assert.equal(change.status, 'disabled')
   assert.equal(change.expires_at, null)
   assert.deepEqual(change.provider_ids, [1, 2, 3])
   assert.equal(change.default_provider_id, 1)
+  assert.deepEqual(change.models, models)
   assert.deepEqual(change.admission, {
     max_concurrent_requests: 2,
     max_requests_per_second: null,

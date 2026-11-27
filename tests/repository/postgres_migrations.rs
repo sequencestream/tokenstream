@@ -75,7 +75,7 @@ async fn postgres_schema_matches_sqlite_constraints() {
     .fetch_one(database.pool())
     .await
     .expect("migration version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 
     let objects: HashSet<String> = sqlx::query(
         "SELECT c.relname AS name
@@ -97,31 +97,63 @@ async fn postgres_schema_matches_sqlite_constraints() {
         "ts_provider",
         "ts_request_log",
         "ts_legacy_gateway_key",
-        "ts_model_alias",
-        "ts_model_alias_target",
-        "ts_model_alias_account_id_idx",
-        "ts_model_alias_target_provider_id_idx",
+        "ts_provider_model",
+        "ts_api_key_model",
+        "ts_api_key_model_target",
+        "ts_provider_model_baseline_idx",
+        "ts_api_key_model_default_idx",
+        "ts_api_key_model_target_provider_model_id_idx",
         "ts_request_log_start_time_idx",
         "ts_request_log_provider_id_idx",
         "ts_request_log_account_id_idx",
+        "ts_request_log_api_key_id_idx",
     ] {
         assert!(objects.contains(expected), "missing {expected}");
     }
+    for removed in ["ts_model_alias", "ts_model_alias_target"] {
+        assert!(!objects.contains(removed), "{removed} is still present");
+    }
 
-    let identity_columns: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)
-         FROM information_schema.columns
-         WHERE table_schema = current_schema()
-           AND ((table_name = 'ts_provider' AND column_name = 'id')
-             OR (table_name = 'ts_request_log' AND column_name = 'id')
-             OR (table_name = 'ts_model_alias' AND column_name = 'id'))
-           AND data_type = 'bigint'
-           AND is_identity = 'YES'",
+    // Integrity between tables is the repository's job, so every table is keyed
+    // by its own identity and declares no foreign key.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::TEXT FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_name LIKE 'ts\\_%' ESCAPE '\\'",
     )
-    .fetch_one(database.pool())
+    .fetch_all(database.pool())
     .await
-    .expect("identity column metadata");
-    assert_eq!(identity_columns, 3);
+    .expect("schema tables");
+    assert!(tables.len() >= 9, "{tables:?}");
+    for table in &tables {
+        let (identity, foreign_keys, primary, positions): (i64, i64, Vec<String>, i64) =
+            sqlx::query_as(
+                "SELECT
+                   (SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = $1
+                      AND column_name = 'id' AND data_type = 'bigint' AND is_identity = 'YES'),
+                   (SELECT COUNT(*) FROM pg_catalog.pg_constraint
+                    WHERE conrelid = to_regclass($1) AND contype = 'f'),
+                   ARRAY(SELECT a.attname::TEXT
+                         FROM pg_catalog.pg_index i
+                         JOIN pg_catalog.pg_attribute a
+                           ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+                         WHERE i.indrelid = to_regclass($1) AND i.indisprimary),
+                   (SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = $1
+                      AND column_name = 'position')",
+            )
+            .bind(table)
+            .fetch_one(database.pool())
+            .await
+            .expect("table key metadata");
+        assert_eq!(identity, 1, "{table} must have a bigint identity id");
+        assert_eq!(foreign_keys, 0, "{table} declares a foreign key");
+        assert_eq!(primary, ["id"], "{table} must be keyed by its own id");
+        assert_eq!(
+            positions, 0,
+            "{table} must name its ordering column order_seq"
+        );
+    }
 
     let suffix = unique_value("constraints");
     let primary_name = format!("primary-{suffix}");
@@ -214,23 +246,6 @@ async fn postgres_schema_matches_sqlite_constraints() {
     .execute(database.pool())
     .await;
     assert!(duplicate_request.is_err());
-
-    let missing_provider = sqlx::query(
-        "INSERT INTO ts_request_log (request_id, provider_id, protocol_type, transport_type, path, start_time)
-         VALUES ($1, 9223372036854775807, 'openai', 'http', '/v1/responses', 1)",
-    )
-    .bind(unique_value("missing-provider"))
-    .execute(database.pool())
-    .await;
-    assert!(missing_provider.is_err());
-
-    assert!(
-        sqlx::query("DELETE FROM ts_provider WHERE id = $1")
-            .bind(provider_id)
-            .execute(database.pool())
-            .await
-            .is_err()
-    );
 
     let deleted_id = insert_provider(database.pool(), &unique_value("deleted")).await;
     sqlx::query("DELETE FROM ts_provider WHERE id = $1")

@@ -1,7 +1,12 @@
 # 0020. Resolve an account model alias by rewriting the selected provider's model name
 
-- Status: Accepted
+- Status: Superseded in part by [ADR 0023](./0023-credential-custom-models-over-provider-allowlists.md)
 - Date: 2026-10-28
+
+The rewrite still runs after provider selection, outside the proxy core, over a bounded prefix. Its
+table now comes from the credential's custom models rather than account aliases, an unknown or
+missing `model` is no longer forwarded unchanged, and an absent model receives the credential's
+default ([ADR 0023](./0023-credential-custom-models-over-provider-allowlists.md)).
 
 ## Context
 

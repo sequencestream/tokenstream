@@ -6,6 +6,7 @@ import {
   type ApiKey,
   type CredentialDebugDecision,
   type ProviderHealthWrite,
+  type ProviderModel,
   type ProviderStatus,
   type ProtocolType,
   type SimulatedCondition,
@@ -22,6 +23,8 @@ import {
   toggleProvider as toggleBoundProvider,
   type CredentialEditDraft,
 } from './keys/edit.ts'
+import CustomModelsEditor from './keys/CustomModelsEditor.vue'
+import { addModel, readModels, type CustomModelDraft } from './keys/models.ts'
 import { chatHistory, debugRequest, isSimulatedCondition, recordTurn, replyPath, type DebugTurn } from './keys/debug.ts'
 import { emptyApiKeyPage, loadApiKeys, type ApiKeyPage } from './keys/list.ts'
 import { boundDraft, boundSummary, emptyBoundDrafts, readBounds, type BoundDrafts } from './limits/bounds.ts'
@@ -57,6 +60,13 @@ const keyPage = ref<ApiKeyPage>({ ...emptyApiKeyPage })
 const accountPage = ref<AccountPage>({ ...emptyAccountPage })
 const editingProviderId = ref<number | null>(null)
 const creatingProvider = ref(false)
+// Allowed models of every listed provider, which credential forms choose from.
+const providerModels = ref<Record<number, ProviderModel[]>>({})
+const modelsProviderId = ref<number | null>(null)
+const modelEdits = ref<Record<number, { upstream_model: string; cost_ratio: string }>>({})
+const newModel = reactive({ upstream_model: '', cost_ratio: '1' })
+const costBaseline = ref<ProviderModel | null>(null)
+const baselineDraft = ref<number | null>(null)
 const oneTimeSecret = ref<string | null>(null)
 const oneTimeAction = ref<PageCopy | null>(null)
 const oneTimePassword = ref<string | null>(null)
@@ -119,6 +129,7 @@ const keyForm = reactive({
   name: '',
   provider_ids: [] as number[],
   default_provider_id: null as number | null,
+  models: addModel([]) as CustomModelDraft[],
   bounds: emptyBoundDrafts(),
 })
 const credentialDialog = ref<HTMLDialogElement | null>(null)
@@ -178,8 +189,9 @@ async function runAction(action: () => Promise<void>) {
   try {
     await action()
   } catch (error) {
-    errorMessage.value = failureCopy(session.handleFailure(error))
+    const failure = session.handleFailure(error)
     if (!session.signedIn.value) resetWorkspace()
+    errorMessage.value = failureCopy(failure)
   } finally {
     busy.value = false
   }
@@ -195,14 +207,17 @@ async function loadReachableViews(): Promise<void> {
   providerPage.value = nextProviders
   logPage.value = nextLogs
   keyPage.value = nextKeys
+  await loadProviderModels()
   if (session.isAdmin.value) {
-    const [nextAccounts, nextSettings] = await Promise.all([
+    const [nextAccounts, nextSettings, nextBaseline] = await Promise.all([
       loadAccounts(api, accountPage.value, true),
       loadSettings(api),
+      api.costBaseline(),
     ])
     accountPage.value = nextAccounts
     settingsPage.value = nextSettings
     resetSettingDrafts()
+    setBaseline(nextBaseline)
     keyForm.account_id = ownAccountId.value || (accountPage.value.items[0]?.id ?? 0)
   }
 }
@@ -247,6 +262,9 @@ watch(activeView, (view) => {
 /** Drops every loaded view when the session ends, including an open debug dialog. */
 function resetWorkspace() {
   providerPage.value = { ...emptyProviderPage }
+  providerModels.value = {}
+  modelsProviderId.value = null
+  setBaseline(null)
   logPage.value = { items: [], cursor: null, exhausted: true }
   keyPage.value = { ...emptyApiKeyPage }
   accountPage.value = { ...emptyAccountPage }
@@ -260,7 +278,102 @@ function resetWorkspace() {
 async function loadMoreProviders() {
   await runAction(async () => {
     providerPage.value = await loadProviders(api, providerPage.value, false)
+    await loadProviderModels()
   })
+}
+
+/** Reads the allowed models of every listed provider and resets their edits. */
+async function loadProviderModels() {
+  const entries = await Promise.all(
+    providers.value.map(async (provider) => [provider.id, await api.providerModels(provider.id)] as const),
+  )
+  providerModels.value = Object.fromEntries(entries)
+  modelEdits.value = Object.fromEntries(
+    entries.flatMap(([, models]) =>
+      models.map((model) => [model.id, { upstream_model: model.upstream_model, cost_ratio: model.cost_ratio }]),
+    ),
+  )
+}
+
+function setBaseline(baseline: ProviderModel | null) {
+  costBaseline.value = baseline
+  baselineDraft.value = baseline?.id ?? null
+}
+
+function toggleModels(providerId: number) {
+  modelsProviderId.value = modelsProviderId.value === providerId ? null : providerId
+  Object.assign(newModel, { upstream_model: '', cost_ratio: '1' })
+  clearFeedback()
+}
+
+async function allowModel(providerId: number) {
+  await runAction(async () => {
+    await api.createProviderModel(providerId, {
+      upstream_model: newModel.upstream_model.trim(),
+      cost_ratio: newModel.cost_ratio.trim(),
+    })
+    Object.assign(newModel, { upstream_model: '', cost_ratio: '1' })
+    notice.value = page('providerModels.created')
+    await loadProviderModels()
+  })
+}
+
+/** Saves only the fields that changed. The baseline keeps its ratio of exactly one. */
+async function saveModel(model: ProviderModel) {
+  const edit = modelEdits.value[model.id]
+  const upstream = edit.upstream_model.trim()
+  const ratio = edit.cost_ratio.trim()
+  const change = {
+    ...(upstream !== model.upstream_model ? { upstream_model: upstream } : {}),
+    ...(!model.is_baseline && ratio !== model.cost_ratio ? { cost_ratio: ratio } : {}),
+  }
+  if (Object.keys(change).length === 0) {
+    clearFeedback()
+    notice.value = page('providerModels.unchanged')
+    return
+  }
+  await runAction(async () => {
+    await api.updateProviderModel(model.provider_id, model.id, change)
+    notice.value = page('providerModels.updated')
+    await loadProviderModels()
+    if (model.is_baseline) setBaseline(await api.costBaseline())
+  })
+}
+
+async function withdrawModel(model: ProviderModel) {
+  if (!window.confirm(t('confirm.modelWithdraw', { name: model.upstream_model }))) return
+  await runAction(async () => {
+    await api.deleteProviderModel(model.provider_id, model.id)
+    notice.value = page('providerModels.withdrawn')
+    await loadProviderModels()
+  })
+}
+
+/** Moves the baseline. The server rescales every ratio, so the page rereads them. */
+async function saveBaseline() {
+  const id = baselineDraft.value
+  if (id === null) return
+  if (id === costBaseline.value?.id) {
+    clearFeedback()
+    notice.value = page('baseline.unchanged')
+    return
+  }
+  await runAction(async () => {
+    setBaseline(await api.setCostBaseline(id))
+    notice.value = page('baseline.saved')
+    await loadProviderModels()
+  })
+}
+
+/** A credential's custom models as one line, such as `coding (default) → a: gpt-5`. */
+function modelSummary(key: ApiKey): string {
+  return key.models
+    .map((model) => {
+      const targets = model.targets.map((target) => `${providerName(target.provider_id)}: ${target.upstream_model}`)
+      const suffix = model.is_default ? t('credential.defaultSuffix') : ''
+      return `${model.name}${suffix} → ${targets.join(', ')}`
+    })
+    .join('; ')
 }
 
 async function loadMoreKeys() {
@@ -305,6 +418,7 @@ async function createProvider() {
     creatingProvider.value = false
     notice.value = page('provider.created')
     providerPage.value = await loadProviders(api, providerPage.value, true)
+    await loadProviderModels()
   })
 }
 
@@ -405,6 +519,7 @@ async function deleteProvider(id: number, name: string) {
     await api.deleteProvider(id)
     notice.value = page('provider.deleted')
     providerPage.value = await loadProviders(api, providerPage.value, true)
+    await loadProviderModels()
   })
 }
 
@@ -460,6 +575,7 @@ function resetKeyForm() {
   keyForm.name = ''
   keyForm.provider_ids = []
   keyForm.default_provider_id = null
+  keyForm.models = addModel([])
   keyForm.account_id = ownAccountId.value || keyForm.account_id
   Object.assign(keyForm.bounds, emptyBoundDrafts())
 }
@@ -586,6 +702,7 @@ function failureText(code: string | null): string {
   if (code === 'empty_reply') return t('debug.failure.empty')
   if (code === 'response_unreadable' || code === 'response_too_large') return t('debug.failure.unreadable')
   if (code === 'target_invalid' || code === 'request_invalid') return t('debug.failure.target')
+  if (code === 'model_unavailable') return t('debug.failure.model')
   return code ?? ''
 }
 
@@ -683,6 +800,11 @@ async function issueKey() {
     errorMessage.value = page(bounds.error)
     return
   }
+  const models = readModels(keyForm.models, keyForm.provider_ids)
+  if ('error' in models) {
+    errorMessage.value = page(models.error)
+    return
+  }
   await runAction(async () => {
     const issued = await api.createApiKey({
       account_id: keyForm.account_id,
@@ -690,6 +812,7 @@ async function issueKey() {
       provider_ids: keyForm.provider_ids,
       default_provider_id: keyForm.default_provider_id,
       status: 'enabled',
+      models: models.value,
       ...bounds.values,
     })
     showSecret(issued.api_key_secret, page('credential.forName', { name: issued.api_key.name }))
@@ -717,6 +840,7 @@ function emptyCredentialEditDraft(): CredentialEditDraft {
     expires_at: '',
     provider_ids: [],
     default_provider_id: null,
+    models: [],
     bounds: emptyBoundDrafts(),
   }
 }
@@ -786,8 +910,13 @@ async function saveKey(id: number) {
     errorMessage.value = page('credential.nameRequired')
     return
   }
+  const models = readModels(keyEditDraft.models, keyEditDraft.provider_ids)
+  if ('error' in models) {
+    errorMessage.value = page(models.error)
+    return
+  }
   await runAction(async () => {
-    await api.updateApiKey(id, changeSetFor(keyEditDraft, expiry.value, bounds.values))
+    await api.updateApiKey(id, changeSetFor(keyEditDraft, expiry.value, bounds.values, models.value))
     editingKeyId.value = null
     notice.value = page('credential.updated')
     // Reloading with the applied conditions keeps the list on one result set.
@@ -1116,7 +1245,7 @@ onMounted(restoreSession)
               <h2 id="credential-issue-title">{{ t('credential.issueTitle') }}</h2>
               <span class="section-note">{{ t('credential.issueNote') }}</span>
             </div>
-            <p v-if="errorMessage" class="alert error wide" role="alert">{{ show(errorMessage) }}</p>
+            <p v-if="errorMessage && issuingCredential" class="alert error wide" role="alert">{{ show(errorMessage) }}</p>
             <label>{{ t('credential.name') }}<input v-model="keyForm.name" maxlength="128" required placeholder="ci" /></label>
             <label v-if="isAdmin">
               {{ t('credential.owningAccount') }}
@@ -1144,6 +1273,13 @@ onMounted(restoreSession)
                 <option v-for="id in keyForm.provider_ids" :key="id" :value="id">{{ providerName(id) }}</option>
               </select>
             </label>
+            <CustomModelsEditor
+              v-model="keyForm.models"
+              :provider-ids="keyForm.provider_ids"
+              :provider-models="providerModels"
+              :provider-name="providerName"
+              group="issue"
+            />
             <fieldset class="wide bounds">
               <legend>{{ t('bounds.legendCredential') }}</legend>
               <label>{{ t('bounds.maxConcurrent') }}
@@ -1263,6 +1399,7 @@ onMounted(restoreSession)
                   <th v-if="isAdmin">{{ t('column.account') }}</th>
                   <th>{{ t('column.status') }}</th>
                   <th class="fill">{{ t('column.providers') }}</th>
+                  <th>{{ t('column.models') }}</th>
                   <th>{{ t('column.bounds') }}</th>
                   <th>{{ t('column.keyId') }}</th>
                   <th>{{ t('column.expires') }}</th>
@@ -1323,6 +1460,15 @@ onMounted(restoreSession)
                       </div>
                     </td>
                     <td>
+                      <CustomModelsEditor
+                        v-model="keyEditDraft.models"
+                        :provider-ids="keyEditDraft.provider_ids"
+                        :provider-models="providerModels"
+                        :provider-name="providerName"
+                        :group="`edit-${key.id}`"
+                      />
+                    </td>
+                    <td>
                       <div class="row-bounds">
                         <input
                           v-model="keyEditBounds.max_concurrent_requests"
@@ -1366,6 +1512,7 @@ onMounted(restoreSession)
                         {{ providerName(id) }}<span v-if="id === key.default_provider_id">{{ t('credential.defaultSuffix') }}</span>{{ index < key.provider_ids.length - 1 ? ', ' : '' }}
                       </span>
                     </td>
+                    <td>{{ modelSummary(key) }}</td>
                     <td>{{ boundSummary([[t('bounds.conc'), key.max_concurrent_requests], [t('bounds.rate'), key.max_requests_per_second], [t('bounds.ws'), key.max_websockets]], t('bounds.unbounded')) }}</td>
                     <td><code>{{ key.key_id }}</code></td>
                     <td>{{ formatDate(key.expires_at) }}</td>
@@ -1516,12 +1663,65 @@ onMounted(restoreSession)
                         <button class="button ghost" @click="beginEdit(provider.id, provider)">{{ t('action.edit') }}</button>
                         <button
                           class="button ghost"
+                          type="button"
+                          :aria-expanded="modelsProviderId === provider.id"
+                          @click="toggleModels(provider.id)"
+                        >{{ t('providerModels.toggle') }}</button>
+                        <button
+                          class="button ghost"
                           :disabled="busy"
                           @click="toggleMaintenance(provider.id, provider.health !== 'maintenance')"
                         >{{ provider.health === 'maintenance' ? t('action.leaveMaintenance') : t('action.maintenance') }}</button>
                         <button class="button ghost" :disabled="busy" @click="toggleProvider(provider.id, provider.status)">{{ provider.status === 'enabled' ? t('action.disable') : t('action.enable') }}</button>
                         <button class="button danger" :disabled="busy" @click="deleteProvider(provider.id, provider.name)">{{ t('action.delete') }}</button>
                       </div>
+                    </td>
+                  </tr>
+                  <tr v-if="modelsProviderId === provider.id" class="models-row">
+                    <td colspan="10">
+                      <div class="section-title">
+                        <h2>{{ t('providerModels.title', { name: provider.name }) }}</h2>
+                        <span class="section-note">{{ t('providerModels.note') }}</span>
+                      </div>
+                      <div v-for="model in providerModels[provider.id] ?? []" :key="model.id" class="provider-model">
+                        <input
+                          v-model="modelEdits[model.id].upstream_model"
+                          maxlength="256"
+                          :aria-label="t('providerModels.ariaUpstream')"
+                        />
+                        <input
+                          v-model="modelEdits[model.id].cost_ratio"
+                          inputmode="decimal"
+                          :disabled="model.is_baseline"
+                          :aria-label="t('providerModels.ariaRatio')"
+                        />
+                        <span v-if="model.is_baseline" class="badge enabled">{{ t('providerModels.baseline') }}</span>
+                        <button class="button ghost" type="button" :disabled="busy" @click="saveModel(model)">{{ t('action.save') }}</button>
+                        <button
+                          class="button danger"
+                          type="button"
+                          :disabled="busy || model.is_baseline"
+                          @click="withdrawModel(model)"
+                        >{{ t('action.delete') }}</button>
+                      </div>
+                      <p v-if="(providerModels[provider.id] ?? []).length === 0" class="section-note">{{ t('providerModels.empty') }}</p>
+                      <form class="provider-model" @submit.prevent="allowModel(provider.id)">
+                        <input
+                          v-model="newModel.upstream_model"
+                          maxlength="256"
+                          required
+                          :placeholder="t('providerModels.upstream')"
+                          :aria-label="t('providerModels.ariaUpstream')"
+                        />
+                        <input
+                          v-model="newModel.cost_ratio"
+                          inputmode="decimal"
+                          required
+                          :placeholder="t('providerModels.ratio')"
+                          :aria-label="t('providerModels.ariaRatio')"
+                        />
+                        <button class="button primary" :disabled="busy">{{ t('providerModels.allow') }}</button>
+                      </form>
                     </td>
                   </tr>
                 </template>
@@ -1646,6 +1846,31 @@ onMounted(restoreSession)
       </template>
 
       <template v-else-if="activeView === 'settings'">
+        <section class="card create-card" :aria-label="t('baseline.title')">
+          <div class="section-title">
+            <h2>{{ t('baseline.title') }}</h2>
+            <span class="section-note">{{ t('baseline.note') }}</span>
+          </div>
+          <form class="provider-model" @submit.prevent="saveBaseline">
+            <label>
+              {{ t('baseline.label') }}
+              <select v-model="baselineDraft">
+                <option :value="null" disabled>{{ t('baseline.none') }}</option>
+                <optgroup
+                  v-for="provider in providers.filter((item) => (providerModels[item.id] ?? []).length > 0)"
+                  :key="provider.id"
+                  :label="provider.name"
+                >
+                  <option v-for="model in providerModels[provider.id]" :key="model.id" :value="model.id">
+                    {{ model.upstream_model }} · {{ model.cost_ratio }}
+                  </option>
+                </optgroup>
+              </select>
+            </label>
+            <button class="button primary" :disabled="busy || baselineDraft === null">{{ t('baseline.save') }}</button>
+          </form>
+          <p v-if="Object.values(providerModels).every((models) => models.length === 0)" class="section-note">{{ t('baseline.empty') }}</p>
+        </section>
         <section class="card table-card">
           <div class="table-wrap">
             <table>
@@ -2180,6 +2405,23 @@ input:focus, select:focus {
 .binding-row .button { padding: 2px var(--space-compact); }
 .binding { display: inline-flex; align-items: center; gap: var(--space-1); margin: 0; }
 .binding input { width: auto; min-width: 0; }
+.custom-models {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  min-width: 18rem;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+}
+.custom-models legend { padding: 0 var(--space-1); color: var(--color-muted); font-size: var(--font-size-meta); }
+.custom-models .section-note { margin: 0; }
+.custom-model,
+.provider-model { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin-bottom: var(--space-1); }
+.custom-model input:not([type="radio"]),
+.provider-model input { flex: 1 1 10rem; width: auto; min-width: 0; }
+.custom-model select { flex: 1 1 10rem; width: auto; min-width: 0; }
+.custom-models > .button { justify-self: start; }
 .badge {
   display: inline-flex;
   padding: 1px var(--space-compact);

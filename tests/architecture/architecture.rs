@@ -26,22 +26,24 @@ const REPOSITORY_CLASSES: &[(&str, Class)] = &[
     ("auth", Class::DataPlane),
     ("auth.gateway", Class::DataPlane),
     ("config", Class::Assembly),
+    ("credential_debug", Class::ControlPlane),
     ("credentials", Class::ControlPlane),
     ("crypto", Class::Shared),
     ("crypto.aes_gcm", Class::Shared),
     ("crypto.gateway_secret", Class::Shared),
     ("crypto.password_work", Class::Shared),
+    ("debug_chat", Class::ControlPlane),
     ("diagnostics", Class::Assembly),
     ("domain", Class::Shared),
     ("events", Class::Events),
     ("local_state", Class::Assembly),
     ("logging", Class::Logging),
-    ("model_aliases", Class::ControlPlane),
     ("model_rewrite", Class::DataPlane),
     ("persistence", Class::Shared),
     ("persistence.postgres", Class::Shared),
     ("persistence.sqlite", Class::Shared),
     ("persistence.time", Class::Shared),
+    ("provider_models", Class::ControlPlane),
     ("providers", Class::ControlPlane),
     ("providers.health", Class::ControlPlane),
     ("proxy", Class::ProxyAssembly),
@@ -705,7 +707,7 @@ fn apply_rules(
         && matches!(
             target_top,
             "admin"
-                | "model_aliases"
+                | "provider_models"
                 | "credentials"
                 | "providers"
                 | "logging"
@@ -716,10 +718,10 @@ fn apply_rules(
             "E_PROXY_BOUNDARY",
             "proxy forwarding modules may depend only on data-plane contracts and shared capabilities",
         ))
-    } else if is_data_plane(source_class) && matches!(target_top, "admin" | "model_aliases") {
+    } else if is_data_plane(source_class) && matches!(target_top, "admin" | "provider_models") {
         Some((
             "E_PLANE_BOUNDARY",
-            "data-plane modules must not depend on control-plane administration or model aliases",
+            "data-plane modules must not depend on control-plane administration or provider models",
         ))
     } else if source == "events"
         && matches!(target_top, "logging" | "persistence" | "admin" | "proxy")
@@ -989,7 +991,7 @@ fn representative_forbidden_edges_are_rejected() {
     let temp = fixture(&[
         (
             "src/lib.rs",
-            "pub mod admin; pub mod domain; pub mod events; pub mod logging; pub mod model_aliases; pub mod persistence; pub mod proxy;",
+            "pub mod admin; pub mod domain; pub mod events; pub mod logging; pub mod provider_models; pub mod persistence; pub mod proxy;",
         ),
         ("src/admin.rs", "pub struct Api;"),
         ("src/domain.rs", "pub struct Value;"),
@@ -998,12 +1000,12 @@ fn representative_forbidden_edges_are_rejected() {
             "use crate::{logging::Writer, persistence::Store}; pub struct Bus(Writer, Store);",
         ),
         ("src/logging.rs", "pub struct Writer;"),
-        ("src/model_aliases.rs", "pub struct Alias;"),
+        ("src/provider_models.rs", "pub struct Alias;"),
         ("src/persistence.rs", "pub struct Store;"),
         ("src/proxy.rs", "pub mod http;"),
         (
             "src/proxy/http.rs",
-            "use crate::{admin::Api, logging::Writer, model_aliases::Alias, persistence::Store}; pub struct Bad(Api, Writer, Alias, Store);",
+            "use crate::{admin::Api, logging::Writer, provider_models::Alias, persistence::Store}; pub struct Bad(Api, Writer, Alias, Store);",
         ),
     ]);
     let classes = [
@@ -1012,7 +1014,7 @@ fn representative_forbidden_edges_are_rejected() {
         ("domain", Class::Shared),
         ("events", Class::Events),
         ("logging", Class::Logging),
-        ("model_aliases", Class::ControlPlane),
+        ("provider_models", Class::ControlPlane),
         ("persistence", Class::Shared),
         ("proxy", Class::ProxyAssembly),
         ("proxy.http", Class::ProxyForwarding),

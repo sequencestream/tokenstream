@@ -63,6 +63,9 @@ async fn providers(database: &SqliteDatabase, count: i64) -> Vec<ProviderId> {
 }
 
 /// A bootstrap account with one enabled credential bound to all `provider_ids`.
+///
+/// Its custom model targets only the last provider, which every provider-set
+/// edit below keeps, so replacing the set never strands a target.
 async fn issued_credential(
     database: &SqliteDatabase,
     provider_ids: &[ProviderId],
@@ -70,14 +73,19 @@ async fn issued_credential(
     let service = credentials(database.clone());
     let account = bootstrap_account(&service).await;
     let issued = service
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "editable".to_owned(),
-            provider_ids.to_vec(),
-            provider_ids.first().copied(),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "editable".to_owned(),
+                provider_ids.to_vec(),
+                provider_ids.first().copied(),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(
+                support::test_models(database, &provider_ids[provider_ids.len() - 1..]).await,
+            ),
+        )
         .await
         .expect("issue an editable credential");
     (service, account.id(), issued.api_key().api_key().id())
@@ -414,14 +422,17 @@ async fn a_refused_edit_leaves_the_credential_untouched() {
         // Each case edits its own credential, so one refused edit cannot be
         // confused with another's leftover.
         let issued = service
-            .create_api_key(CreateApiKeyRequest::new(
-                account.id(),
-                "editable".to_owned(),
-                provider_ids.clone(),
-                provider_ids.first().copied(),
-                None,
-                ApiKeyStatus::Enabled,
-            ))
+            .create_api_key(
+                CreateApiKeyRequest::new(
+                    account.id(),
+                    "editable".to_owned(),
+                    provider_ids.clone(),
+                    provider_ids.first().copied(),
+                    None,
+                    ApiKeyStatus::Enabled,
+                )
+                .with_models(support::test_models(&database, &provider_ids).await),
+            )
             .await
             .expect("issue an editable credential");
         let id = issued.api_key().api_key().id();

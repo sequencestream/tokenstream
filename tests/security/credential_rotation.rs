@@ -67,14 +67,17 @@ async fn rotation_replaces_the_secret_and_retires_the_previous_credential() {
 
     let provider = provider(&service, "primary").await;
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "ci".to_owned(),
-            vec![provider.id()],
-            Some(provider.id()),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "ci".to_owned(),
+                vec![provider.id()],
+                Some(provider.id()),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(support::test_models(&database, &[provider.id()]).await),
+        )
         .await
         .expect("issue a credential");
     let id = issued.api_key().api_key().id();
@@ -169,14 +172,17 @@ async fn rotation_leaves_an_established_snapshot_untouched() {
 
     let provider = provider(&service, "primary").await;
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "ci".to_owned(),
-            vec![provider.id()],
-            Some(provider.id()),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "ci".to_owned(),
+                vec![provider.id()],
+                Some(provider.id()),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(support::test_models(&database, &[provider.id()]).await),
+        )
         .await
         .expect("issue a credential");
 
@@ -396,7 +402,8 @@ async fn rotation_keeps_readers_running_and_sheds_concurrent_secret_writers() {
     let provider = service.create(master_provider("primary")).await.unwrap();
     let accounts = credentials(database.clone());
     let account = bootstrap_account(&accounts).await;
-    let issued = support::issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued =
+        support::issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let mut headers = hyper::HeaderMap::new();
     headers.insert(
         hyper::header::AUTHORIZATION,

@@ -26,10 +26,13 @@ A new architectural fork gets an ADR before the architecture document changes. A
 | [0016](./0016-metadata-event-bus.md) | Accepted | A sideband metadata event bus with per-subscriber bounded queues |
 | [0017](./0017-cardinality-bounded-observability.md) | Accepted | Result classification and a cardinality-bounded exposition |
 | [0018](./0018-probe-derived-provider-isolation.md) | Accepted | Probe-derived provider isolation, and a refusal rather than a reroute |
-| [0019](./0019-account-owned-model-alias-configuration.md) | Accepted | Account-owned model aliases; data-plane resolution superseded in part by 0020 |
-| [0020](./0020-model-alias-request-rewrite.md) | Accepted | Rewrite a caller-facing model alias to the selected provider's model name |
+| [0019](./0019-account-owned-model-alias-configuration.md) | Superseded by 0023 | Account-owned model aliases |
+| [0020](./0020-model-alias-request-rewrite.md) | Superseded in part by 0023 | Rewrite a caller-facing model name to the selected provider's model name |
 | [0021](./0021-consistent-request-preparation-and-recoverable-key-rotation.md) | Accepted | Consistent request preparation, single lifecycle ownership, and recoverable online key rotation |
 | [0022](./0022-syslog-process-diagnostics.md) | Accepted | Readable lines for process diagnostics |
+| [0023](./0023-credential-custom-models-over-provider-allowlists.md) | Accepted | Credential custom models over provider model allowlists; default model insertion |
+| [0024](./0024-cost-ratios-against-one-baseline-model.md) | Accepted | Cost ratios against one baseline model, rescaled when the baseline moves |
+| [0025](./0025-application-enforced-references.md) | Accepted | Application-enforced references, identity keys, and ordering columns |
 
 ## Template
 

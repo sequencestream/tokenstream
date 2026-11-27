@@ -1,11 +1,16 @@
-//! Replaces one caller-facing model name after the provider is already selected.
+//! Resolves the caller-facing model name after the provider is already selected.
 //!
-//! The proxy core does not depend on this module. An empty alias table skips
-//! every read. A non-empty table scans a bounded prefix for a single top-level
-//! JSON string named `model` and, when that string is an alias for the selected
-//! provider, replaces only that string. The scan tracks strings and nesting. It
-//! does not validate the rest of the payload. The unread remainder of an HTTP
-//! body streams through unchanged.
+//! The proxy core does not depend on this module. A request body is scanned
+//! through a bounded prefix for a single top-level JSON string named `model`.
+//! Only the credential's custom model names are accepted; each is replaced by
+//! the selected provider's upstream model. A JSON object without a `model`
+//! receives the credential's default custom model. An empty body passes
+//! through, and every other body is refused. The scan tracks strings and
+//! nesting. It does not validate the rest of the payload. The unread remainder
+//! of an HTTP body streams through unchanged.
+//!
+//! A WebSocket client message is checked only when it carries a top-level
+//! `model`; a message without one is forwarded unchanged.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,12 +20,12 @@ use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::{Body, Frame, SizeHint};
 
-use crate::domain::{AliasLookup, ModelAliasTable, ModelRewriteFailure};
+use crate::domain::{ModelLookup, ModelRewriteFailure, ModelTable};
 
 /// How many leading body bytes the HTTP rewrite will scan.
 ///
-/// The bound is what keeps a request with aliases from buffering an entire
-/// payload. A top-level `model` that begins past this prefix is left unchanged.
+/// The bound is what keeps a request from buffering an entire payload. A body
+/// whose top-level `model` cannot be found within this prefix is refused.
 pub const MODEL_PREFIX_LIMIT: usize = 64 * 1024;
 
 /// A failure while preparing a body for the proxy.
@@ -32,11 +37,11 @@ pub enum PrepareError {
     Read,
 }
 
-/// A request body after the alias decision, ready for the proxy to stream.
+/// A request body after the model decision, ready for the proxy to stream.
 ///
-/// `Original` is the untouched downstream body, used when the account has no
-/// aliases. `Prefixed` replays the bytes the adapter already had to read, then
-/// the unread remainder.
+/// `Original` is the untouched downstream body, used when nothing was read.
+/// `Prefixed` replays the bytes the adapter already had to read, then the
+/// unread remainder.
 pub struct RewrittenBody<B> {
     state: BodyState<B>,
     length_changed: bool,
@@ -143,22 +148,20 @@ fn add_len(hint: SizeHint, extra: u64) -> SizeHint {
 /// Rewrites a complete client text message.
 ///
 /// `Ok(None)` means the message is forwarded unchanged. `Ok(Some)` is the
-/// replacement. A message longer than the HTTP prefix is scanned only through
-/// that prefix; the remainder is copied after it.
-pub fn rewrite_text(
-    table: &ModelAliasTable,
-    text: &str,
-) -> Result<Option<String>, ModelRewriteFailure> {
-    if table.is_empty() {
-        return Ok(None);
-    }
+/// replacement. A message without a top-level `model` is forwarded unchanged,
+/// and a model is never injected. A message longer than the HTTP prefix is
+/// scanned only through that prefix; when no model decision is reached there,
+/// the message is refused because a later `model` would escape the allowlist.
+pub fn rewrite_text(table: &ModelTable, text: &str) -> Result<Option<String>, ModelRewriteFailure> {
     let bytes = text.as_bytes();
-    let (head, tail) = if bytes.len() > MODEL_PREFIX_LIMIT {
+    let truncated = bytes.len() > MODEL_PREFIX_LIMIT;
+    let (head, tail) = if truncated {
         bytes.split_at(MODEL_PREFIX_LIMIT)
     } else {
         (bytes, &[][..])
     };
-    let decision = commit(head, table)?;
+    let decision =
+        decide(head, table, Mode::Message { truncated }, true)?.unwrap_or(Decision::Passthrough);
     match decision {
         Decision::Passthrough => Ok(None),
         Decision::Replace(mut replaced) => {
@@ -176,27 +179,23 @@ pub fn rewrite_text(
 
 /// Reads at most [`MODEL_PREFIX_LIMIT`] bytes and decides the rewrite.
 ///
-/// An empty table returns the original body without polling it.
-pub async fn prepare<B>(
-    table: &ModelAliasTable,
-    mut body: B,
-) -> Result<RewrittenBody<B>, PrepareError>
+/// Reading stops as soon as the prefix decides the outcome. An empty body is
+/// returned without change.
+pub async fn prepare<B>(table: &ModelTable, mut body: B) -> Result<RewrittenBody<B>, PrepareError>
 where
     B: Body<Data = Bytes> + Unpin,
 {
-    if table.is_empty() {
-        return Ok(RewrittenBody::original(body));
-    }
-
     let mut buffered = Vec::new();
     let mut overflow = Bytes::new();
     let mut trailers = None;
     loop {
-        // `Pending` means the prefix is incomplete, not that the body failed.
-        // A body failure is the `frame()` error below.
-        match classify(&buffered, table) {
-            Ok(Progress::Ready) => return apply(body, buffered, overflow, trailers, table),
-            Ok(Progress::Pending) => {}
+        // `None` means the prefix is undecided, not that the body failed. A
+        // body failure is the `frame()` error below.
+        match decide(&buffered, table, Mode::Request, false) {
+            Ok(Some(decision)) => {
+                return Ok(apply(body, buffered, overflow, trailers, decision));
+            }
+            Ok(None) => {}
             Err(error) => return Err(PrepareError::Rewrite(error)),
         }
         if buffered.len() >= MODEL_PREFIX_LIMIT {
@@ -226,7 +225,10 @@ where
         }
     }
 
-    apply(body, buffered, overflow, trailers, table)
+    let decision = decide(&buffered, table, Mode::Request, true)
+        .map_err(PrepareError::Rewrite)?
+        .unwrap_or(Decision::Passthrough);
+    Ok(apply(body, buffered, overflow, trailers, decision))
 }
 
 fn apply<B>(
@@ -234,25 +236,13 @@ fn apply<B>(
     buffered: Vec<u8>,
     overflow: Bytes,
     trailers: Option<HeaderMap>,
-    table: &ModelAliasTable,
-) -> Result<RewrittenBody<B>, PrepareError> {
-    match commit(&buffered, table).map_err(PrepareError::Rewrite)? {
-        Decision::Passthrough => Ok(finish(
-            body,
-            Bytes::from(buffered),
-            overflow,
-            trailers,
-            false,
-        )),
+    decision: Decision,
+) -> RewrittenBody<B> {
+    match decision {
+        Decision::Passthrough => finish(body, Bytes::from(buffered), overflow, trailers, false),
         Decision::Replace(replaced) => {
             let changed = replaced.len() != buffered.len();
-            Ok(finish(
-                body,
-                Bytes::from(replaced),
-                overflow,
-                trailers,
-                changed,
-            ))
+            finish(body, Bytes::from(replaced), overflow, trailers, changed)
         }
     }
 }
@@ -289,53 +279,94 @@ enum Decision {
     Replace(Vec<u8>),
 }
 
-enum Progress {
-    Ready,
-    Pending,
+/// What is being scanned, which decides how a payload without a model is treated.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// An HTTP request body: a JSON object without a model receives the
+    /// default, and anything other than an empty body or a JSON object is
+    /// refused.
+    Request,
+    /// A WebSocket client message: only a top-level model is checked.
+    /// `truncated` means the scanned bytes are a prefix of a longer message.
+    Message { truncated: bool },
 }
 
-/// Whether the bytes already decide the rewrite.
+/// Decides the rewrite from the bytes read so far.
 ///
-/// `Pending` means a later byte could still reveal the top-level model. The
-/// replacement itself is built only by [`commit`], once, when the prefix is
-/// finished or the object has ended.
-fn classify(bytes: &[u8], table: &ModelAliasTable) -> Result<Progress, ModelRewriteFailure> {
-    match Scan::new(bytes, table, false).walk() {
-        Halt::Reject(error) => Err(error),
-        Halt::Settled => Ok(Progress::Ready),
-        Halt::NeedMore { .. } => Ok(Progress::Pending),
+/// `Ok(None)` means a later byte could still change the outcome; it is only
+/// returned while `finished` is false.
+fn decide(
+    bytes: &[u8],
+    table: &ModelTable,
+    mode: Mode,
+    finished: bool,
+) -> Result<Option<Decision>, ModelRewriteFailure> {
+    let mut scan = Scan::new(bytes, table);
+    let halt = scan.walk();
+    let settled = match halt {
+        Halt::Reject(error) => return Err(error),
+        Halt::NeedMore { .. } if !finished => return Ok(None),
+        Halt::NeedMore { inside_model: true } => return Err(ModelRewriteFailure::Invalid),
+        other => other,
+    };
+    if let Some(hit) = &scan.hit {
+        return Ok(Some(Decision::Replace(splice(bytes, hit))));
     }
-}
-
-/// Builds the rewrite from a finished prefix.
-///
-/// A cut inside the top-level model string fails. Any other unfinished prefix
-/// keeps a model string already completed, and otherwise forwards the bytes.
-fn commit(bytes: &[u8], table: &ModelAliasTable) -> Result<Decision, ModelRewriteFailure> {
-    let mut scan = Scan::new(bytes, table, true);
-    match scan.walk() {
-        Halt::Reject(error) => Err(error),
-        Halt::NeedMore { inside_model: true } => Err(ModelRewriteFailure::Invalid),
-        Halt::NeedMore {
-            inside_model: false,
+    let decision = match (mode, settled) {
+        (Mode::Request, Halt::Closed { open, empty }) => {
+            Decision::Replace(splice(bytes, &injection(table, open, empty)?))
         }
-        | Halt::Settled => Ok(scan.decision()),
+        (Mode::Request, Halt::NotObject) => return Err(ModelRewriteFailure::NotAllowed),
+        (Mode::Request, Halt::Malformed) => return Err(ModelRewriteFailure::Invalid),
+        (Mode::Request, _) if bytes.iter().all(u8::is_ascii_whitespace) => Decision::Passthrough,
+        (Mode::Request, _) => return Err(ModelRewriteFailure::Invalid),
+        (Mode::Message { truncated: true }, Halt::NeedMore { .. }) => {
+            return Err(ModelRewriteFailure::Invalid);
+        }
+        (Mode::Message { .. }, _) => Decision::Passthrough,
+    };
+    Ok(Some(decision))
+}
+
+/// The default model inserted as the first member of an object without one.
+fn injection(
+    table: &ModelTable,
+    open: usize,
+    empty: bool,
+) -> Result<Replacement, ModelRewriteFailure> {
+    let upstream = match table.default_model() {
+        ModelLookup::Upstream(upstream) => upstream,
+        ModelLookup::Unavailable => return Err(ModelRewriteFailure::Unavailable),
+        ModelLookup::NotAllowed => return Err(ModelRewriteFailure::NotAllowed),
+    };
+    let mut text = b"\"model\":".to_vec();
+    text.extend_from_slice(quote(upstream).as_bytes());
+    if !empty {
+        text.push(b',');
     }
+    Ok(Replacement {
+        start: open + 1,
+        end: open + 1,
+        text,
+    })
 }
 
 struct Replacement {
     start: usize,
     end: usize,
-    upstream: String,
+    text: Vec<u8>,
+}
+
+fn quote(value: &str) -> String {
+    serde_json::to_string(value).expect("a Rust string is always a JSON string")
 }
 
 fn splice(bytes: &[u8], replacement: &Replacement) -> Vec<u8> {
-    let quoted = serde_json::to_string(&replacement.upstream)
-        .expect("a Rust string is always a JSON string");
-    let mut out =
-        Vec::with_capacity(bytes.len() - (replacement.end - replacement.start) + quoted.len());
+    let mut out = Vec::with_capacity(
+        bytes.len() - (replacement.end - replacement.start) + replacement.text.len(),
+    );
     out.extend_from_slice(&bytes[..replacement.start]);
-    out.extend_from_slice(quoted.as_bytes());
+    out.extend_from_slice(&replacement.text);
     out.extend_from_slice(&bytes[replacement.end..]);
     out
 }
@@ -343,15 +374,25 @@ fn splice(bytes: &[u8], replacement: &Replacement) -> Vec<u8> {
 struct Scan<'a> {
     input: &'a [u8],
     index: usize,
-    table: &'a ModelAliasTable,
-    capture: bool,
+    table: &'a ModelTable,
     model_seen: bool,
     hit: Option<Replacement>,
 }
 
 enum Halt {
-    Settled,
-    NeedMore { inside_model: bool },
+    /// The first significant byte does not open a JSON object.
+    NotObject,
+    /// The top-level object broke structurally before it closed.
+    Malformed,
+    /// The top-level object opened at `open` closed; `empty` when it had no member.
+    Closed {
+        open: usize,
+        empty: bool,
+    },
+    /// The bytes ended before the scan could settle.
+    NeedMore {
+        inside_model: bool,
+    },
     Reject(ModelRewriteFailure),
 }
 
@@ -366,71 +407,57 @@ enum Skip {
     Confused,
 }
 
+const NEED_MORE: Halt = Halt::NeedMore {
+    inside_model: false,
+};
+
 impl<'a> Scan<'a> {
-    fn new(input: &'a [u8], table: &'a ModelAliasTable, capture: bool) -> Self {
+    fn new(input: &'a [u8], table: &'a ModelTable) -> Self {
         Self {
             input,
             index: 0,
             table,
-            capture,
             model_seen: false,
             hit: None,
         }
     }
 
-    fn decision(&self) -> Decision {
-        match &self.hit {
-            Some(hit) => Decision::Replace(splice(self.input, hit)),
-            None => Decision::Passthrough,
-        }
-    }
-
     fn walk(&mut self) -> Halt {
         if self.skip_ws().is_err() {
-            return Halt::NeedMore {
-                inside_model: false,
-            };
+            return NEED_MORE;
         }
         if self.peek() != Some(b'{') {
-            return Halt::Settled;
+            return Halt::NotObject;
         }
+        let open = self.index;
         self.index += 1;
-        self.top_object()
+        self.top_object(open)
     }
 
     /// Reads one top-level object, recording at most one `model` string.
     ///
-    /// A structural break before that string settles as a passthrough. A second
-    /// `model`, or a `model` whose value is not a string, rejects.
-    fn top_object(&mut self) -> Halt {
+    /// A second `model`, a `model` whose value is not a string, and a name that
+    /// is not a custom model on this provider reject.
+    fn top_object(&mut self, open: usize) -> Halt {
+        let mut empty = true;
         loop {
             if self.skip_ws().is_err() {
-                return Halt::NeedMore {
-                    inside_model: false,
-                };
+                return NEED_MORE;
             }
             match self.peek() {
-                Some(b'}') => {
-                    self.index += 1;
-                    return Halt::Settled;
+                Some(b'}') if empty => {
+                    return Halt::Closed { open, empty };
                 }
                 Some(b'"') => {}
-                Some(_) => return Halt::Settled,
-                None => {
-                    return Halt::NeedMore {
-                        inside_model: false,
-                    };
-                }
+                Some(_) => return Halt::Malformed,
+                None => return NEED_MORE,
             }
             let key = match self.decode_string() {
                 Ok(key) => key,
-                Err(Stop::NeedMore) => {
-                    return Halt::NeedMore {
-                        inside_model: false,
-                    };
-                }
-                Err(Stop::Invalid) => return Halt::Settled,
+                Err(Stop::NeedMore) => return NEED_MORE,
+                Err(Stop::Invalid) => return Halt::Malformed,
             };
+            empty = false;
             let is_model = key == "model";
             if is_model {
                 if self.model_seen {
@@ -439,18 +466,14 @@ impl<'a> Scan<'a> {
                 self.model_seen = true;
             }
             if self.skip_ws().is_err() {
-                return Halt::NeedMore {
-                    inside_model: false,
-                };
+                return NEED_MORE;
             }
             if self.peek() != Some(b':') {
-                return Halt::Settled;
+                return Halt::Malformed;
             }
             self.index += 1;
             if self.skip_ws().is_err() {
-                return Halt::NeedMore {
-                    inside_model: false,
-                };
+                return NEED_MORE;
             }
             if is_model {
                 if self.peek() != Some(b'"') {
@@ -464,48 +487,35 @@ impl<'a> Scan<'a> {
                 };
                 let end = self.index;
                 match self.table.lookup(&decoded) {
-                    AliasLookup::Unavailable => {
+                    ModelLookup::Upstream(upstream) => {
+                        self.hit = Some(Replacement {
+                            start,
+                            end,
+                            text: quote(upstream).into_bytes(),
+                        });
+                    }
+                    ModelLookup::Unavailable => {
                         return Halt::Reject(ModelRewriteFailure::Unavailable);
                     }
-                    AliasLookup::Passthrough => {}
-                    AliasLookup::Upstream(upstream) => {
-                        if self.capture {
-                            self.hit = Some(Replacement {
-                                start,
-                                end,
-                                upstream: upstream.to_owned(),
-                            });
-                        }
+                    ModelLookup::NotAllowed => {
+                        return Halt::Reject(ModelRewriteFailure::NotAllowed);
                     }
                 }
             } else {
                 match self.skip_value() {
                     Skip::Done => {}
-                    Skip::NeedMore => {
-                        return Halt::NeedMore {
-                            inside_model: false,
-                        };
-                    }
-                    Skip::Confused => return Halt::Settled,
+                    Skip::NeedMore => return NEED_MORE,
+                    Skip::Confused => return Halt::Malformed,
                 }
             }
             if self.skip_ws().is_err() {
-                return Halt::NeedMore {
-                    inside_model: false,
-                };
+                return NEED_MORE;
             }
             match self.peek() {
                 Some(b',') => self.index += 1,
-                Some(b'}') => {
-                    self.index += 1;
-                    return Halt::Settled;
-                }
-                Some(_) => return Halt::Settled,
-                None => {
-                    return Halt::NeedMore {
-                        inside_model: false,
-                    };
-                }
+                Some(b'}') => return Halt::Closed { open, empty },
+                Some(_) => return Halt::Malformed,
+                None => return NEED_MORE,
             }
         }
     }
@@ -710,17 +720,22 @@ impl<'a> Scan<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::{BodyExt, Empty, Full};
 
-    fn table() -> ModelAliasTable {
-        let mut table = ModelAliasTable::default();
-        table.insert_available("coding".to_owned(), "gpt-5.2-codex".to_owned());
-        table.insert_unavailable("writing".to_owned());
+    fn table() -> ModelTable {
+        let mut table = ModelTable::default();
+        table.insert("coding".to_owned(), Some("gpt-5.2-codex".to_owned()), true);
+        table.insert("writing".to_owned(), None, false);
         table
     }
 
+    async fn prepared(table: &ModelTable, body: &'static [u8]) -> Result<Vec<u8>, PrepareError> {
+        let rewritten = prepare(table, Full::new(Bytes::from_static(body))).await?;
+        Ok(rewritten.collect().await.expect("body").to_bytes().to_vec())
+    }
+
     #[test]
-    fn an_alias_replaces_only_the_top_level_model_string() {
+    fn a_custom_model_replaces_only_the_top_level_model_string() {
         let rewritten = rewrite_text(
             &table(),
             r#"{"input":{"model":"coding"},"model":"coding","n":1}"#,
@@ -733,18 +748,34 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_model_name_and_a_missing_model_pass_through() {
-        let raw = r#"{"model":"gpt-5.2-codex","messages":[]}"#;
-        assert_eq!(rewrite_text(&table(), raw).expect("raw"), None);
+    fn a_raw_upstream_name_and_an_unknown_name_are_not_allowed() {
+        for body in [
+            r#"{"model":"gpt-5.2-codex","messages":[]}"#,
+            r#"{"model":"unknown"}"#,
+        ] {
+            assert_eq!(
+                rewrite_text(&table(), body),
+                Err(ModelRewriteFailure::NotAllowed)
+            );
+        }
+        assert_eq!(
+            rewrite_text(&ModelTable::default(), r#"{"model":"coding"}"#),
+            Err(ModelRewriteFailure::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn a_message_without_a_model_passes_through_and_is_never_injected() {
         assert_eq!(
             rewrite_text(&table(), r#"{"messages":[]}"#).expect("missing"),
             None
         );
         assert_eq!(rewrite_text(&table(), "not-json").expect("text"), None);
+        assert_eq!(rewrite_text(&table(), "{not-json").expect("broken"), None);
     }
 
     #[test]
-    fn an_alias_without_a_target_and_an_ambiguous_model_fail() {
+    fn a_custom_model_without_a_target_and_an_ambiguous_model_fail() {
         assert_eq!(
             rewrite_text(&table(), r#"{"model":"writing"}"#),
             Err(ModelRewriteFailure::Unavailable)
@@ -761,17 +792,20 @@ mod tests {
 
     #[test]
     fn escapes_are_decoded_for_matching_and_reencoded_for_the_upstream_name() {
-        let mut quoted = ModelAliasTable::default();
-        quoted.insert_available("coding".to_owned(), "gpt\"5".to_owned());
-        let rewritten = rewrite_text(&quoted, r#"{"model":"cod\u0069ng"}"#).expect("escaped alias");
+        let mut quoted = ModelTable::default();
+        quoted.insert("coding".to_owned(), Some("gpt\"5".to_owned()), true);
+        let rewritten = rewrite_text(&quoted, r#"{"model":"cod\u0069ng"}"#).expect("escaped name");
         assert_eq!(rewritten.as_deref(), Some(r#"{"model":"gpt\"5"}"#));
     }
 
     #[test]
-    fn a_model_past_the_prefix_is_left_unchanged() {
+    fn a_message_whose_model_cannot_be_found_within_the_prefix_is_refused() {
         let padding = "x".repeat(MODEL_PREFIX_LIMIT);
         let body = format!(r#"{{"pad":"{padding}","model":"coding"}}"#);
-        assert_eq!(rewrite_text(&table(), &body).expect("late model"), None);
+        assert_eq!(
+            rewrite_text(&table(), &body),
+            Err(ModelRewriteFailure::Invalid)
+        );
     }
 
     #[test]
@@ -784,12 +818,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_model_string_fails_and_unfollowed_json_passes_through() {
+    fn a_cut_model_string_fails_and_a_found_model_survives_later_breakage() {
         assert_eq!(
             rewrite_text(&table(), r#"{"model":"cod"#),
             Err(ModelRewriteFailure::Invalid)
         );
-        assert_eq!(rewrite_text(&table(), "{not-json").expect("broken"), None);
         let rewritten = rewrite_text(&table(), r#"{"model":"coding",}"#).expect("trailing comma");
         assert_eq!(rewritten.as_deref(), Some(r#"{"model":"gpt-5.2-codex",}"#));
         let nested = rewrite_text(
@@ -809,17 +842,69 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_table_does_not_read_the_body() {
-        let body = Full::new(Bytes::from_static(br#"{"model":"coding"}"#));
-        let rewritten = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
-            .block_on(prepare(&ModelAliasTable::default(), body))
+    #[tokio::test]
+    async fn an_empty_body_is_not_read_into_a_prefix() {
+        let rewritten = prepare(&table(), Empty::<Bytes>::new())
+            .await
             .expect("prepare");
         assert!(!rewritten.length_changed());
         assert!(matches!(rewritten.state, BodyState::Original(_)));
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_model_receives_the_default_upstream_model() {
+        assert_eq!(
+            prepared(&table(), br#"{"n":1}"#).await.expect("default"),
+            br#"{"model":"gpt-5.2-codex","n":1}"#
+        );
+        assert_eq!(
+            prepared(&table(), br#" { } "#).await.expect("empty object"),
+            br#" {"model":"gpt-5.2-codex" } "#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_usable_default_is_refused() {
+        let mut unavailable = ModelTable::default();
+        unavailable.insert("writing".to_owned(), None, true);
+        assert_eq!(
+            prepared(&unavailable, br#"{"n":1}"#).await,
+            Err(PrepareError::Rewrite(ModelRewriteFailure::Unavailable))
+        );
+        assert_eq!(
+            prepared(&ModelTable::default(), br#"{"n":1}"#).await,
+            Err(PrepareError::Rewrite(ModelRewriteFailure::NotAllowed))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_not_one_json_object_is_refused() {
+        assert_eq!(
+            prepared(&table(), b"not-json").await,
+            Err(PrepareError::Rewrite(ModelRewriteFailure::NotAllowed))
+        );
+        assert_eq!(
+            prepared(&table(), br#"[{"model":"coding"}]"#).await,
+            Err(PrepareError::Rewrite(ModelRewriteFailure::NotAllowed))
+        );
+        for malformed in [&br#"{"n":1"#[..], br#"{"n" 1}"#, br#"{"n":1,}"#] {
+            assert_eq!(
+                prepare(&table(), Full::new(Bytes::from_static(malformed)))
+                    .await
+                    .err(),
+                Some(PrepareError::Rewrite(ModelRewriteFailure::Invalid))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_model_lies_past_the_prefix_is_refused() {
+        let padding = "x".repeat(MODEL_PREFIX_LIMIT);
+        let body = format!(r#"{{"pad":"{padding}","model":"coding"}}"#);
+        assert_eq!(
+            prepare(&table(), Full::new(Bytes::from(body))).await.err(),
+            Some(PrepareError::Rewrite(ModelRewriteFailure::Invalid))
+        );
     }
 
     #[tokio::test]

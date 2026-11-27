@@ -6,27 +6,27 @@ Read this document first, then the [ADR index](./adr/), then the module designs 
 
 ## 1. Positioning
 
-Tokenstream is a transparent, account-scoped AI gateway. It terminates downstream connections, authenticates an account-owned gateway credential, resolves exactly one upstream provider, validates the requested route and transport, replaces credentials, and relays HTTP/SSE byte streams and WebSocket messages. The proxy core does not interpret application payloads. An account may store model aliases, and after a provider is selected a separate adapter may replace one caller-facing model name with that provider's upstream model name ([ADR 0020](./adr/0020-model-alias-request-rewrite.md)).
+Tokenstream is a transparent, account-scoped AI gateway. It terminates downstream connections, authenticates an account-owned gateway credential, resolves exactly one upstream provider, validates the requested route and transport, replaces credentials, and relays HTTP/SSE byte streams and WebSocket messages. The proxy core does not interpret application payloads. A provider allows a list of upstream models, a credential names the only custom models its caller may use, and after a provider is selected a separate adapter replaces the caller's custom model name with that provider's upstream model name ([ADR 0023](./adr/0023-credential-custom-models-over-provider-allowlists.md)).
 
 The gateway is infrastructure, not application logic. It does not select models, transform payloads, choose transports, schedule or bill usage, or make fallback decisions. A credential may be bound to several providers and selects one of them through a dedicated non-payload field; it never selects through the body.
 
 ## 2. Core Principles
 
-1. **Payload transparency**: The proxy core never inspects, deserializes, or adapts application payloads. Normal proxy duties — terminating connections, removing hop-by-hop headers, replacing credentials — are not application-protocol conversion. The proxy core never reads or injects fields such as `model`, messages, tool calls, or streaming events. The one exception is the model-alias adapter, which may replace a single top-level `model` string after the provider is already selected, and which lives outside the proxy core ([ADR 0020](./adr/0020-model-alias-request-rewrite.md)).
+1. **Payload transparency**: The proxy core never inspects, deserializes, or adapts application payloads. Normal proxy duties — terminating connections, removing hop-by-hop headers, replacing credentials — are not application-protocol conversion. The proxy core never reads or injects fields such as `model`, messages, tool calls, or streaming events. The one exception is the model-rewrite adapter, which replaces or inserts a single top-level `model` string after the provider is already selected, and which lives outside the proxy core ([ADR 0023](./adr/0023-credential-custom-models-over-provider-allowlists.md)).
 2. **Loose coupling to upstream versions**: Ordinary application field and event additions pass through without gateway changes. Only changes to paths, authentication, or transport handshakes may require configuration or code changes.
 3. **Client-owned fallback**: The WebSocket↔HTTP/SSE fallback decision belongs to the client SDK or CLI. The gateway never converts a WebSocket exchange into an HTTP request or vice versa, and never creates the fallback request. A later HTTP request after a failed WebSocket handshake is an independent request with its own identity and log record.
 4. **Performance first**: The gateway is fully asynchronous, built with Rust and Tokio, with bounded streaming and backpressure, no garbage collector, and no full-body buffering. It is built for high-concurrency, long-lived connections whose memory use stays bounded regardless of connection duration.
 5. **Identity before everything else**: Every data-plane credential belongs to an account, so traffic always has an owner. Per-user limits, per-user logs, billing, and any future user-named routing attach to that owner rather than inventing a second notion of caller.
 6. **Explicit scope discipline**: Tokenstream provides unified multi-provider access, transparent transport, basic configuration, basic observability, and basic upstream health. Scheduling, billing, rate limiting, retries, caching, load balancing, protocol conversion, and token parsing stay out of scope. An unhealthy provider is isolated by refusing new work, not by rerouting it: choosing a different upstream, retrying, or admitting trial traffic is scheduling and stays out of scope ([ADR 0018](./adr/0018-probe-derived-provider-isolation.md)). Any future capability that conflicts with transparency must be a separate adapter built outside the proxy core, approved explicitly rather than folded into the core.
 
-> **Model-selection boundary**: Choosing the provider, injecting a missing model, and falling over to another provider belong to the client. The gateway resolves exactly one provider from the credential and the dedicated selection header, then may replace a caller-facing alias with that provider's configured model name. It does not invent a model that the request omitted.
+> **Model-selection boundary**: Choosing the provider and falling over to another provider belong to the client. The gateway resolves exactly one provider from the credential and the dedicated selection header, then maps the caller's custom model name to that provider's allowed model. A request that names no model receives the credential's default custom model. A name the credential does not declare is refused; the gateway never forwards an unlisted model.
 
 ## 3. Non-Negotiable Constraints
 
-- **Proxy**: The proxy core never reads, injects, or validates application fields. The model-alias adapter is outside that core: it may read a bounded prefix of a request to replace one top-level `model` string, and it never buffers the rest of the body. HTTP request and response bodies are streamed with bounded buffers and backpressure, never fully buffered. WebSocket application messages are relayed by the proxy core without deserialization, under configured message and connection bounds. A caller-supplied text replacement, when the alias table is non-empty, runs before that relay and does not apply to binary or control frames or to upstream messages. There is no retry, no reconnect, no protocol conversion, and no load balancing. Client cancellation cancels the associated upstream request. A request addressed to an unhealthy provider is refused before any upstream is contacted, and an exchange already admitted completes under the state it started in ([ADR 0018](./adr/0018-probe-derived-provider-isolation.md)).
+- **Proxy**: The proxy core never reads, injects, or validates application fields. The model-rewrite adapter is outside that core: it reads a bounded prefix of a request to replace or insert one top-level `model` string, and it never buffers the rest of the body. HTTP request and response bodies are streamed with bounded buffers and backpressure, never fully buffered. WebSocket application messages are relayed by the proxy core without deserialization, under configured message and connection bounds. The model check of a client text message runs before that relay and does not apply to binary or control frames or to upstream messages. There is no retry, no reconnect, no protocol conversion, and no load balancing. Client cancellation cancels the associated upstream request. A request addressed to an unhealthy provider is refused before any upstream is contacted, and an exchange already admitted completes under the state it started in ([ADR 0018](./adr/0018-probe-derived-provider-isolation.md)).
 - **Logging**: Request logging is best-effort, metadata-only, and must never block proxy traffic. The proxy reports lifecycle facts to a sideband event bus rather than to one log queue ([ADR 0016](./adr/0016-metadata-event-bus.md)). Separately, process diagnostics are one plain line on standard error ([ADR 0022](./adr/0022-syslog-process-diagnostics.md)). A UTC timestamp, the textual level, and the bracketed target introduce the constant sentence; the stable event name and any audited, low-cardinality context fields follow that sentence as `key: value` pairs separated by ` | `. An immutable safety gate admits only the closed set of audited Tokenstream diagnostic events and fields before an operator-selected verbosity filter is applied. Operator settings cannot admit dependency or other unknown events. Process diagnostics never enter the lifecycle bus or request-log database. No event, diagnostic, stored log, or metric carries a credential plaintext or hash, an authentication or cookie value, a database connection string or binding, a path containing private local state, a full URL, a query string, arbitrary underlying error text, or any part of a request or response payload. Metrics carry no key IDs, URLs with query strings, or other high-cardinality secrets.
 - **Observability**: The operational exposition is a fixed set of series labelled by at most two dimensions, transport type and a coarse result classification of four members — success, gateway failure, upstream failure, and client cancellation ([ADR 0017](./adr/0017-cardinality-bounded-observability.md)). That classification is a total function over the fine failure-category set a request record and a gateway error use, so nothing falls through unclassified. An exchange is counted once at the point its result is decided, and a request refused before it became work is a rejection with a named layer and reason rather than a failure of a request that never started. Latency percentiles are read from cumulative buckets whose boundaries are fixed at compile time and shared by every series, with an unbounded top bucket so a slow observation is never discarded. The exposition is rendered from compiled closed sets, so its size is a property of the build rather than of traffic, and recording a fact adds no lock and no allocation to the forwarding path. The control plane serves it to an authenticated administrator only, and the data plane serves it at no path. Provider and account dimensions are deliberately excluded until an alert needs them. Upstream health adds probe outcomes over a closed outcome set and a per-state count of providers, which are bounded and carry no provider dimension ([ADR 0018](./adr/0018-probe-derived-provider-isolation.md)).
-- **Bounds**: HTTP alias preparation is bounded by both the fixed prefix and a total duration equal to the stream idle timeout, while occupying global connection capacity. It does not consume per-provider or per-credential rate allowances before validation. A global semaphore bounds admitted proxy connections. Admission is layered: a global gate, then optional per-provider and per-credential layers that count concurrent requests and request rate, plus a per-credential bound on long-lived WebSocket connections ([ADR 0015](./adr/0015-layered-transport-admission.md)). Every layer decides only from connection-level facts and never reads a payload; every acquisition is non-blocking, so an exhausted layer rejects immediately instead of queueing. No component may accumulate without a bound: WebSocket message sizes and outbound queues, HTTP body buffering, database pool size, every event subscriber queue, and idle HTTP connections retained per upstream origin are all bounded. The subscriber set is fixed before either listener binds and a bus handed to the proxy is sealed by construction, so fan-out reads a fixed collection of bounded queues. Fan-out is per subscriber and is not atomic: a subscriber that is full, closed, or stopped drops that event for itself, counts it under its own name, and starves no other subscriber, because a slow consumer must never become a reason a request fails. Idle connections to an origin expire after an explicit deadline, so a changing endpoint cannot retain sockets indefinitely. Authentication hashing has independent data-plane and control-plane compute budgets inside a process-wide ceiling, and authentication lookups may reserve pooled database connections. Lookup exhaustion and database execution deadlines fail closed with a sanitized gateway error. Upstream connect, response-header, idle, shutdown, and database operation durations are explicit timeouts.
+- **Bounds**: HTTP model preparation is bounded by both the fixed prefix and a total duration equal to the stream idle timeout, while occupying global connection capacity. It does not consume per-provider or per-credential rate allowances before validation. A global semaphore bounds admitted proxy connections. Admission is layered: a global gate, then optional per-provider and per-credential layers that count concurrent requests and request rate, plus a per-credential bound on long-lived WebSocket connections ([ADR 0015](./adr/0015-layered-transport-admission.md)). Every layer decides only from connection-level facts and never reads a payload; every acquisition is non-blocking, so an exhausted layer rejects immediately instead of queueing. No component may accumulate without a bound: WebSocket message sizes and outbound queues, HTTP body buffering, database pool size, every event subscriber queue, and idle HTTP connections retained per upstream origin are all bounded. The subscriber set is fixed before either listener binds and a bus handed to the proxy is sealed by construction, so fan-out reads a fixed collection of bounded queues. Fan-out is per subscriber and is not atomic: a subscriber that is full, closed, or stopped drops that event for itself, counts it under its own name, and starves no other subscriber, because a slow consumer must never become a reason a request fails. Idle connections to an origin expire after an explicit deadline, so a changing endpoint cannot retain sockets indefinitely. Authentication hashing has independent data-plane and control-plane compute budgets inside a process-wide ceiling, and authentication lookups may reserve pooled database connections. Lookup exhaustion and database execution deadlines fail closed with a sanitized gateway error. Upstream connect, response-header, idle, shutdown, and database operation durations are explicit timeouts.
 
 ## 4. Security Invariants
 
@@ -40,7 +40,7 @@ The gateway is infrastructure, not application logic. It does not select models,
 - Decrypted keys live only in short-lived secret wrappers: they are never logged, serialized, rendered by debug output, or returned by an API.
 - The control plane authenticates accounts, not a process-wide passphrase. A session carries the account identity and one of two fixed roles; there is no general permission table.
 - Plane separation is absolute: a control-plane session never authenticates data-plane traffic, and a data-plane credential never authenticates a control-plane request.
-- A regular user may read and write only its own credentials and model aliases. It cannot write providers or process settings, cannot manage accounts, and cannot observe another account's credentials or aliases.
+- A regular user may read and write only its own credentials, including their custom models. It may read provider model allowlists and the cost baseline so it can choose targets, but cannot write providers, allowed models, the baseline, or process settings, cannot manage accounts, and cannot observe another account's credentials.
 
 ## 5. Route and Transport Policy
 
@@ -77,7 +77,7 @@ flowchart LR
     C[Client / SDK / CLI] -->|Account-owned gateway credential| DP[Data-plane API]
     DP --> A[Credential, account, and provider resolution]
     A --> R[Route and transport validation]
-    R --> M[Model-alias rewrite]
+    R --> M[Model rewrite]
     M --> H[HTTP / SSE proxy]
     M --> W[WebSocket proxy]
     H --> U[Configured upstream provider]
@@ -119,25 +119,26 @@ Further boundaries:
    - Anthropic `/v1/messages`: standard HTTP and SSE streaming.
 2. **Streaming proxy**: SSE chunks are forwarded as they arrive. WebSocket messages are relayed bidirectionally without interpreting application payloads.
 3. **Multiple upstream providers**: Each provider has an endpoint, protocol type, and encrypted upstream key. The gateway replaces the gateway credential in the provider's native authentication header, preserving the OpenAI Bearer or Anthropic `x-api-key` form. A credential may be bound to several providers and selects exactly one of them per request without reading the body.
-4. **Opaque request forwarding**: HTTP bodies and WebSocket application messages pass through the proxy core without inspecting application fields. A caller-facing model alias is replaced, when one is configured for the selected provider, before that core sees the payload. Clients still supply every other field the upstream requires.
+4. **Opaque request forwarding**: HTTP bodies and WebSocket application messages pass through the proxy core without inspecting application fields. The caller's custom model name is replaced with the selected provider's upstream model, or the default is inserted, before that core sees the payload. Clients still supply every other field the upstream requires.
 5. **Non-blocking asynchronous logging**: Transport-layer metadata only. No payload parsing and no token counting. Log I/O must not block the request path.
 6. **A sideband lifecycle event bus**: The proxy reports a closed set of transport facts to a bus with a fixed set of bounded subscribers. Fan-out is per subscriber, a saturated subscriber loses only its own copy, and nothing about a subscriber can change a proxy result. The request-log writer is the first subscriber.
 7. **An operational exposition**: Throughput and pass/fail by transport and coarse result, latency percentiles over the whole exchange, HTTP and WebSocket connections in flight, per-subscriber dropped and attempted event counts, and admission refusals by the layer that refused. It is built from compiled closed sets, adds no payload, and counts no token.
 8. **Accounts and credentials**: Accounts can be created, enabled, and disabled. Every data-plane credential belongs to an account, is created and rotated by that account, and identifies the account to the gateway. Each request still resolves to exactly one provider.
-9. **Two fixed roles**: Administrators manage accounts, credentials, model aliases, providers, and process settings. Regular users manage only their own credentials and model aliases. There is no general permission table.
-10. **Administration**: Provider create, read, update, disable, and restricted delete; account, credential, and model-alias management; request-log queries by increasing ID cursor; process settings with compiled defaults and an operator overlay.
+9. **Two fixed roles**: Administrators manage accounts, credentials, providers with their allowed models, the cost baseline, and process settings. Regular users manage only their own credentials and their custom models. There is no general permission table.
+10. **Administration**: Provider create, read, update, disable, and restricted delete; provider model allowlists with cost ratios and the cost baseline; account and credential management, including custom models; request-log queries by increasing ID cursor; process settings with compiled defaults and an operator overlay.
 11. **Layered admission**: Optional per-provider and per-credential bounds on concurrent requests and request rate, and a per-credential bound on long-lived WebSocket connections. Each is configured explicitly, applies to new work only, and fails closed with the existing sanitized gateway errors.
 12. **Upstream health and isolation**: A provider configured with a probe path is probed on an interval, and consecutive failures past a threshold isolate it, while a single successful probe recovers it. An isolated provider refuses new work before any upstream is contacted and is never rerouted elsewhere. An administrator may hold a provider in manual maintenance, which suppresses probing entirely. Health is persisted, a newly created provider starts healthy, and a health state is read only by an administrator ([ADR 0018](./adr/0018-probe-derived-provider-isolation.md)).
-13. **Account-owned model aliases**: An account may store a bounded set of aliases, each with one or more provider-specific upstream model names ([ADR 0019](./adr/0019-account-owned-model-alias-configuration.md)). After the request has resolved to one provider, the gateway freezes that provider's names into the snapshot and rewrites a matching caller-facing `model` to the upstream name. The alias does not select the provider. Events, logs, and metrics do not carry either name ([ADR 0020](./adr/0020-model-alias-request-rewrite.md)).
+13. **Provider allowlists and credential custom models**: A provider lists the upstream models it allows. A credential declares a bounded set of custom models, each naming at most one allowed model per bound provider, with exactly one default. After the request has resolved to one provider, the gateway freezes that provider's mapping into the request context, replaces a custom name with the upstream name, inserts the default when the model is absent, and refuses any other name. A custom model does not select the provider. Events, logs, and metrics do not carry either name ([ADR 0023](./adr/0023-credential-custom-models-over-provider-allowlists.md)).
+14. **Cost ratios**: Every allowed model carries a cost ratio against one global baseline model chosen by an administrator. Moving the baseline rescales every ratio. Ratios are configuration only; nothing is computed from them yet ([ADR 0024](./adr/0024-cost-ratios-against-one-baseline-model.md)).
 
 ### Excluded
 
 1. Application-layer protocol conversion, including conversion between WebSocket and SSE.
 2. Cluster deployment, weighted traffic routing, and priority routing.
 3. Application-layer scheduling: rerouting a request to a different provider, retries, request/response caching, weighted, priority, or latency-based upstream selection, load balancing, half-open trial traffic, proactive upstream termination, and disconnect-loss mitigation. Provider credentials are looked up directly for each new request or connection; there is no application-level credential cache. Admission counting belongs to the transport layer, not here ([ADR 0015](./adr/0015-layered-transport-admission.md)). Upstream health is not scheduling: a probe decides whether a provider is isolated, and isolation refuses new work rather than choosing where that work goes ([ADR 0018](./adr/0018-probe-derived-provider-isolation.md)).
-4. Token parsing, usage billing, cost estimation, and reconciliation.
+4. Token parsing, usage billing, cost estimation, and reconciliation. A cost ratio is stored configuration, not an estimate.
 5. A general role and permission system. Roles are a fixed set, and adding one is an architectural change.
-6. Choosing an upstream by a request body field, default-model injection, response model rewriting, and multi-provider failover or retries. Resolving a stored alias to the already-selected provider's model name is included.
+6. Choosing an upstream by a request body field, response model rewriting, and multi-provider failover or retries. Mapping a custom model to the already-selected provider's allowed model, and inserting the credential's default model, are included.
 7. A dashboard page, alert rules, notification channels, and a productized tracing exporter. An alert reads the exposition; the gateway does not evaluate or deliver one.
 8. Per-provider and per-account metric dimensions, exact percentiles, and any token or usage metric. Provider and account series are a deliberate deferral: the cost when they are needed is series count, not a change in what a series means ([ADR 0017](./adr/0017-cardinality-bounded-observability.md)).
 9. Aggregate allowances wider than one credential, monthly token quotas, and any accounting-based allowance. A credential carries the per-caller admission bounds; an account-wide aggregate belongs to the billing stage, which has no measurement to divide ([ADR 0015](./adr/0015-layered-transport-admission.md)).
@@ -158,21 +159,17 @@ A credential also carries its own admission bounds: a maximum concurrent request
 
 A credential never carries a protocol of its own. The protocol belongs to the provider it resolves to, and the required downstream credential header is chosen from that provider.
 
-### Model alias
+### Custom model
 
-A model alias belongs to exactly one account. It contains an identity, an account-scoped unique name,
-one or more targets, and a creation time. A target contains one provider identity and one opaque upstream
-model name. A provider appears at most once within an alias.
+A custom model belongs to exactly one credential. It contains a caller-facing name unique within the credential, whether it is the credential's default, and one or more targets. A target names one provider the credential is bound to and one model that provider allows; a provider appears at most once within a custom model. A credential holds at least one and at most 100 custom models, and exactly one is the default. The stored order is for stable round-trips and carries no priority or fallback meaning.
 
-Target order is persisted for stable configuration round-trips but carries no priority, weight,
-fallback, or scheduling semantics. Alias ownership cannot be changed. Accounts and providers named by
-an alias cannot be deleted while the reference remains.
+A custom model does not select a provider. A request freezes the credential's custom models for the one provider it already resolved, which bounds the frozen table by the same cap. Request preparation retains that table as a separate adapter context; transparent forwarding receives no model configuration. An allowed model that a custom model targets cannot be withdrawn, and a provider a custom model targets cannot be unbound, while the reference remains.
 
-An alias is not part of a credential and does not select a provider. A request snapshot may freeze the
-account's alias names for the one provider that request already resolved. That frozen table is what
-the rewrite adapter reads. Events, logs, and metrics still do not carry the names. An account holds
-at most 100 aliases, which is the bound on the frozen table. Request preparation retains that table
-as a separate adapter context; transparent forwarding receives no alias configuration.
+### Provider model and cost baseline
+
+A provider model is one upstream model a provider allows. It contains an identity, the provider, the opaque upstream model name unique within that provider, a cost ratio, whether it is the baseline, and creation and change times. A provider allows at most 200 models. A model that is not listed cannot be reached through that provider.
+
+A cost ratio is a positive exact decimal with at most six fractional digits, bounded above, measured against one global baseline model. At most one provider model is the baseline, and its ratio is exactly one. Choosing another baseline rescales every ratio atomically; a rescale that would leave the representable range changes nothing ([ADR 0024](./adr/0024-cost-ratios-against-one-baseline-model.md)).
 
 ### Provider and request snapshot
 
@@ -184,7 +181,7 @@ A provider may also carry an optional health configuration: a probe path, a fail
 
 Provider health is a state of healthy, isolated, or manual maintenance. It is persisted, so an isolation survives the restart that most often follows an incident, while a newly created provider starts healthy. Every transition is conditional on the state its writer observed, so a probe and an administrator cannot silently overwrite each other. Reading a health state and entering or leaving maintenance are administrator operations.
 
-A new request resolves its credential, bounded bindings, owning account, selected provider, and bounded alias projection from one consistent database view, on reserved authentication capacity under one total lookup deadline. The view is released before hashing. A write committed before the view is visible; a concurrent edit may affect the next request. No database transaction is held during hashing or forwarding ([ADR 0021](./adr/0021-consistent-request-preparation-and-recoverable-key-rotation.md)). After credential verification and upstream-key decryption, the gateway creates an immutable, request-local snapshot containing the account identity, the credential identity, exactly one provider with its protocol type, endpoint, decrypted upstream credential and health state, and the admission bounds of both the credential and the selected provider. A request or WebSocket connection retains its snapshot until completion, so later account, credential, role, binding, health, or limit changes never alter admitted work.
+A new request resolves its credential, bounded bindings, owning account, selected provider, and bounded custom-model projection from one consistent database view, on reserved authentication capacity under one total lookup deadline. The view is released before hashing. A write committed before the view is visible; a concurrent edit may affect the next request. No database transaction is held during hashing or forwarding ([ADR 0021](./adr/0021-consistent-request-preparation-and-recoverable-key-rotation.md)). After credential verification and upstream-key decryption, the gateway creates an immutable, request-local snapshot containing the account identity, the credential identity, exactly one provider with its protocol type, endpoint, decrypted upstream credential and health state, and the admission bounds of both the credential and the selected provider. A request or WebSocket connection retains its snapshot until completion, so later account, credential, role, binding, health, or limit changes never alter admitted work.
 
 ### Admission layers
 
@@ -207,7 +204,7 @@ An absent end time means that no completion event was persisted; it does not pro
 
 ### Persistence
 
-Account names, gateway-key lookup identifiers, and request IDs are unique. Account, credential, provider, and request-log primary keys are database-generated, increasing positive integers. The internal request ID is generated before logging and remains separate from the request-log row ID because best-effort logging may drop a row. Request logs retain their account, credential, and provider associations, so a record referenced by logs cannot be deleted; disabling is the normal retirement operation. Lists use an increasing ID cursor, never page numbers or offsets. SQLite and PostgreSQL provide equivalent behavior, and timestamps use UTC. When no database URL is supplied, the process uses SQLite in the process data directory (`~/.tokenstream` unless overridden). The master key and the bootstrap administrator's password hash are files in that directory, not database rows.
+Account names, gateway-key lookup identifiers, and request IDs are unique. Account, credential, provider, and request-log primary keys are database-generated, increasing positive integers. The internal request ID is generated before logging and remains separate from the request-log row ID because best-effort logging may drop a row. Request logs retain their account, credential, and provider associations, so a record referenced by logs cannot be deleted; disabling is the normal retirement operation. Lists use an increasing ID cursor, never page numbers or offsets. The schema declares no foreign keys: every reference is checked by the application inside the write transaction, and a delete that would orphan a reference is refused. Every table has a database-generated `id` primary key, and every column that orders rows within a parent is named `order_seq` ([ADR 0025](./adr/0025-application-enforced-references.md)). SQLite and PostgreSQL provide equivalent behavior, and timestamps use UTC. When no database URL is supplied, the process uses SQLite in the process data directory (`~/.tokenstream` unless overridden). The master key and the bootstrap administrator's password hash are files in that directory, not database rows.
 
 ## 10. Public Surfaces
 
@@ -254,14 +251,14 @@ Account creation returns a generated password only when the request supplied non
 | `GET /admin/api/api-keys?after_id=&limit=&account_id=` | List redacted credential summaries by increasing ID |
 | `POST /admin/api/api-keys` | Create a credential for an account and return its plaintext once |
 | `GET /admin/api/api-keys/{id}` | Read one redacted credential with its bindings |
-| `PATCH /admin/api/api-keys/{id}` | Change name, bindings, default provider, expiration, status, or admission bounds |
+| `PATCH /admin/api/api-keys/{id}` | Change name, bindings, default provider, custom models, expiration, status, or admission bounds |
 | `DELETE /admin/api/api-keys/{id}` | Delete an unreferenced credential; otherwise return `409` |
 | `POST /admin/api/api-keys/{id}:rotate` | Replace the secret and return the new credential once |
 | `POST /admin/api/api-keys/{id}:debug` | Evaluate one simulated admission for that credential |
 
 A regular user reaches only its own credentials and may name only its own account. An administrator reaches every credential and may disable any of them. Neither can observe a plaintext that was already issued.
 
-A debug check reads the credential, its account, and the bound providers, then applies conditions supplied only for that check. Each condition is `normal`, `network_error`, or `unreachable`. `normal` follows the stored status and health. `unreachable` refuses new work before any upstream contact. `network_error` is a single failed connect, with no retry and no connection. A condition is not written back to the provider. The check never selects a different bound provider when the chosen one is unavailable, and it never returns a credential secret. An optional `provider_id` selects the way a request header would; when it is absent, the credential's default is used, or else its first binding. An optional `message` of at most 4000 Unicode scalar values is the operator's turn. An optional `history` goes with that message and holds earlier user and assistant turns only. When the decision is to forward and a message is present, the control plane makes one non-streaming completion call to the selected provider and returns the model's text in `reply`. That call names no model: the gateway does not invent one, so the provider applies its own default or answers that a model is required, and either answer shows whether the provider accepted the stored upstream credential. A refusal or a simulated network error does not open a connection. The call is not retried. `upstream_status` and `upstream_error` describe that one call; `upstream_error` is safe to show and does not contain a credential. The credential's owner and an administrator may run the check. A check on another account's credential is forbidden.
+A debug check reads the credential, its account, and the bound providers, then applies conditions supplied only for that check. Each condition is `normal`, `network_error`, or `unreachable`. `normal` follows the stored status and health. `unreachable` refuses new work before any upstream contact. `network_error` is a single failed connect, with no retry and no connection. A condition is not written back to the provider. The check never selects a different bound provider when the chosen one is unavailable, and it never returns a credential secret. An optional `provider_id` selects the way a request header would; when it is absent, the credential's default is used, or else its first binding. An optional `message` of at most 4000 Unicode scalar values is the operator's turn. An optional `history` goes with that message and holds earlier user and assistant turns only. When the decision is to forward and a message is present, the control plane makes one non-streaming completion call to the selected provider and returns the model's text in `reply`. That call names the upstream model that the credential's default custom model maps to on the selected provider, as a gateway request without a model would. When the default has no target there, nothing is sent and `upstream_error` is `model_unavailable`. The provider's answer shows whether it accepted the stored upstream credential and the model. A refusal or a simulated network error does not open a connection. The call is not retried. `upstream_status` and `upstream_error` describe that one call; `upstream_error` is safe to show and does not contain a credential. The credential's owner and an administrator may run the check. A check on another account's credential is forbidden.
 
 ```json
 {
@@ -289,7 +286,11 @@ Create request:
   "provider_ids": [1, 2],
   "default_provider_id": 1,
   "expires_at": null,
-  "status": "enabled"
+  "status": "enabled",
+  "models": [
+    { "name": "coding", "is_default": true, "provider_model_ids": [11, 21] },
+    { "name": "writing", "provider_model_ids": [22] }
+  ]
 }
 ```
 
@@ -306,6 +307,16 @@ The create and rotate responses include a one-time field, and later reads omit i
     "expires_at": null,
     "provider_ids": [1, 2],
     "default_provider_id": 1,
+    "models": [
+      {
+        "name": "coding",
+        "is_default": true,
+        "targets": [
+          { "provider_id": 1, "provider_model_id": 11, "upstream_model": "gpt-5.2-codex" },
+          { "provider_id": 2, "provider_model_id": 21, "upstream_model": "claude-sonnet-4-5" }
+        ]
+      }
+    ],
     "created_at": "2026-09-29T00:00:00Z"
   },
   "api_key_secret": "key-id.secret"
@@ -314,32 +325,7 @@ The create and rotate responses include a one-time field, and later reads omit i
 
 `provider_ids` is the allowed set in preference order and must be non-empty. `default_provider_id`, when present, must be a member of that set. A credential with exactly one allowed provider needs no selector.
 
-### Model alias API
-
-| Method and path | Purpose |
-| --- | --- |
-| `GET /admin/api/model-aliases?after_id=&limit=&account_id=` | List aliases by increasing ID |
-| `POST /admin/api/model-aliases` | Create an alias for an account |
-| `GET /admin/api/model-aliases/{id}` | Read one alias and its targets |
-| `PATCH /admin/api/model-aliases/{id}` | Change the name or replace the complete target set |
-| `DELETE /admin/api/model-aliases/{id}` | Delete an alias |
-
-A regular user may reach only aliases owned by its session account. An administrator may reach every
-alias. The create request names an account, an alias name, and a non-empty target array:
-
-```json
-{
-  "account_id": 1,
-  "name": "coding-default",
-  "targets": [
-    { "provider_id": 1, "upstream_model": "gpt-5.2-codex" }
-  ]
-}
-```
-
-Responses preserve target order. That order is presentation state only and does not select a provider.
-The same alias name may exist under different accounts, while a duplicate within one account returns a
-conflict.
+`models` lists the custom models. Creation requires at least one, with exactly one marked `is_default`. Each names the allowed provider models it maps to, at most one per provider, each on a provider in `provider_ids`. An edit that names `models` replaces the whole set; an edit that changes `provider_ids` must leave every target on a provider that stays bound. A target that is not an allowed model returns `404 provider_model_not_found`, a target on an unbound provider returns `400 model_target_outside_providers`, and any other malformed set returns `400 invalid_request`.
 
 ### Provider administration API
 
@@ -381,7 +367,26 @@ Create response:
 }
 ```
 
-An upstream-key update is write-only and never returns the old or new plaintext. A provider is deleted only when neither request logs nor credential bindings reference it; disabling is the normal retirement operation.
+An upstream-key update is write-only and never returns the old or new plaintext. A provider is deleted only when no credential binding, custom-model target, request log, or the cost baseline references it; disabling is the normal retirement operation. Deleting a provider also removes the models it allows.
+
+### Provider model and cost baseline API
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /admin/api/providers/{id}/models` | List the models a provider allows, in stored order |
+| `POST /admin/api/providers/{id}/models` | Allow one more upstream model with its cost ratio |
+| `PATCH /admin/api/providers/{id}/models/{model_id}` | Rename an allowed model or change its cost ratio |
+| `DELETE /admin/api/providers/{id}/models/{model_id}` | Withdraw an allowed model no custom model targets |
+| `GET /admin/api/cost-baseline` | Read `{ "baseline": ... }`, which is `null` until one is chosen |
+| `PUT /admin/api/cost-baseline` | Make an allowed model the baseline and rescale every ratio |
+
+Reads are open to every signed-in account so a credential owner can choose targets. Writes are administrator only.
+
+```json
+{ "upstream_model": "gpt-5.2-codex", "cost_ratio": "2.5" }
+```
+
+A cost ratio is written and read as a decimal string, so it stays exact; a JSON number is also accepted on write. The baseline request is `{ "provider_model_id": 11 }`. A duplicate upstream name on one provider returns `409 provider_model_conflict`, more than the per-provider cap returns `409 provider_model_limit`, changing the baseline's ratio or withdrawing the baseline returns `409 provider_model_baseline`, withdrawing a targeted model returns `409 provider_model_in_use`, and a rescale out of range returns `409 cost_ratio_out_of_range`.
 
 ### Process settings API
 
@@ -428,7 +433,7 @@ Gateway-generated failures use a small, stable envelope:
 }
 ```
 
-Core data-plane error codes are `invalid_gateway_credential`, `provider_disabled`, `provider_unhealthy`, `account_disabled`, `key_expired`, `no_provider_selected`, `model_alias_unavailable`, `invalid_model_field`, `unsupported_route`, `invalid_upgrade`, `upstream_connect_failed`, `upstream_timeout`, `connection_limit_reached`, `resource_exhausted`, and `internal_error`. `model_alias_unavailable` and `invalid_model_field` are `400`. An alias that does not name the selected provider, and a top-level `model` that cannot be rewritten unambiguously, both fail before that payload is forwarded. Invalid or duplicate credentials return `401`, unsupported routes or upgrades return `404` or `400` respectively, an unhealthy provider returns `503`, upstream connection failures return `502`, upstream timeouts return `504`, a full connection limit returns `503`, and exhausted hashing or database capacity for a new request returns `503` with `resource_exhausted`. A credential that resolves to no provider fails closed as `no_provider_selected` before any upstream contact. Provider deletion may additionally return the control-plane error `provider_in_use` with `409`; deleting a referenced account or credential returns `in_use`. Messages are sanitized. Once an upstream HTTP response is received — including a rejected WebSocket handshake — its status and body pass through and are not wrapped in this envelope. Connection failures that produce no upstream response use a sanitized gateway error. Invalid local input fails before upstream contact.
+Core data-plane error codes are `invalid_gateway_credential`, `provider_disabled`, `provider_unhealthy`, `account_disabled`, `key_expired`, `no_provider_selected`, `model_not_allowed`, `model_unavailable`, `invalid_model_field`, `unsupported_route`, `invalid_upgrade`, `upstream_connect_failed`, `upstream_timeout`, `connection_limit_reached`, `resource_exhausted`, and `internal_error`. `model_not_allowed`, `model_unavailable`, and `invalid_model_field` are `400`. A name the credential does not declare, or a body that is not a JSON object, is not allowed; a custom model, or the default, with no target on the selected provider is unavailable; and a top-level `model` that cannot be read unambiguously, or that is not found inside the bounded prefix, is invalid. Each fails before that payload is forwarded. Invalid or duplicate credentials return `401`, unsupported routes or upgrades return `404` or `400` respectively, an unhealthy provider returns `503`, upstream connection failures return `502`, upstream timeouts return `504`, a full connection limit returns `503`, and exhausted hashing or database capacity for a new request returns `503` with `resource_exhausted`. A credential that resolves to no provider fails closed as `no_provider_selected` before any upstream contact. Provider deletion may additionally return the control-plane error `provider_in_use` with `409`; deleting a referenced account or credential returns `in_use`. Messages are sanitized. Once an upstream HTTP response is received — including a rejected WebSocket handshake — its status and body pass through and are not wrapped in this envelope. Connection failures that produce no upstream response use a sanitized gateway error. Invalid local input fails before upstream contact.
 
 ## 11. Module Map
 
@@ -443,18 +448,17 @@ Production modules have a closed, version-controlled classification and mechanic
 | Decisions | [`adr/`](./adr/) | Why the current rules were chosen among alternatives |
 | Process | [`modules/process.md`](./modules/process.md) | Defaulted settings, listener binding, graceful shutdown |
 | Authentication | [`modules/authentication.md`](./modules/authentication.md) | Gateway credential verification and immutable snapshots |
-| Accounts and credentials | [`modules/credentials.md`](./modules/credentials.md) | Account ownership, credential lifecycle, and provider bindings |
-| Model aliases | [`modules/model-aliases.md`](./modules/model-aliases.md) | Account-owned alias configuration and provider-specific targets |
-| Model rewrite | [`modules/model-rewrite.md`](./modules/model-rewrite.md) | Replacement of a caller-facing model name after provider selection |
+| Accounts and credentials | [`modules/credentials.md`](./modules/credentials.md) | Account ownership, credential lifecycle, provider bindings, and custom models |
+| Model rewrite | [`modules/model-rewrite.md`](./modules/model-rewrite.md) | Custom-model replacement and default insertion after provider selection |
 | Routing | [`modules/routing.md`](./modules/routing.md) | Allowlist decision over provider, method, path, and transport |
 | Proxy | [`modules/proxy.md`](./modules/proxy.md) | HTTP/SSE streaming and bidirectional WebSocket relay |
-| Providers | [`modules/providers.md`](./modules/providers.md) | Upstream configuration, encrypted secrets, health, and online key rotation |
+| Providers | [`modules/providers.md`](./modules/providers.md) | Upstream configuration, allowed models and cost ratios, encrypted secrets, health, and online key rotation |
 | Events | [`modules/events.md`](./modules/events.md) | The request-lifecycle sideband event bus and its bounded subscribers |
 | Logging | [`modules/logging.md`](./modules/logging.md) | Bounded, non-blocking transport-metadata logging |
 | Observability | [`modules/observability.md`](./modules/observability.md) | The bounded operational exposition and its result classification |
 | Administration | [`modules/administration.md`](./modules/administration.md) | Control-plane session, APIs, administration page, and page presentation |
 
-Recommended reading order after this document: the [ADR index](./adr/), then Process, Authentication, Accounts and credentials, Model aliases, Routing, Proxy, Providers, Events, Logging, Observability, Administration. Provider health is designed inside the providers document rather than in a document of its own, because a provider's probe configuration, state machine, and invariants are one concern.
+Recommended reading order after this document: the [ADR index](./adr/), then Process, Authentication, Accounts and credentials, Model rewrite, Routing, Proxy, Providers, Events, Logging, Observability, Administration. Provider health is designed inside the providers document rather than in a document of its own, because a provider's probe configuration, state machine, and invariants are one concern.
 
 ## 12. Verification
 

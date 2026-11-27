@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Validate and persist provider configuration, encrypt upstream keys, supply the provider records authentication selects from a credential's bindings, and hold the health state that decides whether a provider is offered new work.
+Validate and persist provider configuration and the models each provider allows, keep cost ratios against one baseline model, encrypt upstream keys, supply the provider records authentication selects from a credential's bindings, and hold the health state that decides whether a provider is offered new work.
 
 ## Design
 
@@ -12,7 +12,13 @@ A provider also carries its own admission bounds: a maximum concurrent request c
 
 There is no application-level credential cache ([ADR 0004](../adr/0004-request-local-immutable-snapshots.md)). Each new request resolves its provider through the credential it presented. Control-plane writes are transactional and never mutate a snapshot already held by an active stream.
 
-Request logs and credential bindings both pin providers ([ADR 0010](../adr/0010-dual-storage-and-cursor-lists.md)). Delete is restricted; disable is the normal retirement. HTTPS endpoints are required except in explicit development mode.
+A provider lists the upstream models it **allows** ([ADR 0023](../adr/0023-credential-custom-models-over-provider-allowlists.md)). A model that is not listed cannot be reached through the provider, because a credential's custom models may only target listed models and the gateway refuses every other name. An allowed model has an opaque upstream name, unique within its provider, and a cost ratio. A provider allows at most 200 models. Renaming an allowed model changes what every custom model targeting it sends upstream, from the next request on.
+
+A **cost ratio** states how expensive a model is relative to one global **baseline** model ([ADR 0024](../adr/0024-cost-ratios-against-one-baseline-model.md)). It is a positive exact decimal with at most six fractional digits and a fixed upper bound, and it is exchanged as a decimal string so no reader rounds it. Ratios are kept with the allowlist so every provider, model, and ratio is edited in one place. The baseline's ratio is exactly one and cannot be edited. Choosing another baseline divides every ratio by the new baseline's previous ratio, rounding half up, in one transaction; if any result leaves the range, nothing changes. Nothing is computed from the ratios yet.
+
+Allowed models are read by every signed-in account, so a credential owner can pick targets, and written only by an administrator. A model a custom model targets cannot be withdrawn, and the baseline cannot be withdrawn while it is the baseline.
+
+Request logs, credential bindings, and the cost baseline pin providers ([ADR 0010](../adr/0010-dual-storage-and-cursor-lists.md)). References are checked by the application inside the write transaction rather than by database constraints ([ADR 0025](../adr/0025-application-enforced-references.md)). Delete is restricted; disable is the normal retirement. Deleting an unreferenced provider removes the models it allows. HTTPS endpoints are required except in explicit development mode.
 
 SQLite and PostgreSQL must behave equivalently for uniqueness, cursors, and delete restriction.
 
@@ -40,11 +46,27 @@ sequenceDiagram
     Note over Auth: Admitted streams keep their snapshots
 
     Admin->>P: Delete
-    alt Logs, credential bindings, or a model alias reference the provider
+    alt Logs, credential bindings, or the cost baseline reference the provider
         P-->>Admin: 409 provider_in_use
     else Unreferenced
-        P->>Store: Delete
+        P->>Store: Delete the provider and its allowed models
         Store-->>P: Removed
+    end
+
+    Admin->>P: Allow, edit, or withdraw a model
+    alt Duplicate name, cap reached, baseline ratio, or targeted model
+        P-->>Admin: 409, nothing written
+    else Valid
+        P->>Store: Write the allowed model
+        Store-->>P: Persisted row
+    end
+
+    Admin->>P: Choose the baseline
+    P->>Store: Rescale every ratio and mark the baseline in one transaction
+    alt A ratio leaves the range
+        Store-->>Admin: 409 cost_ratio_out_of_range, nothing changed
+    else All in range
+        Store-->>Admin: The new baseline
     end
 ```
 

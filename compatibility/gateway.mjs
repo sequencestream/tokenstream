@@ -13,6 +13,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 // receives the hash; the password itself is supplied by the profile.
 const ADMIN_PASSWORD_HASH = "$argon2id$v=19$m=19456,t=2,p=1$dG9rZW5zdHJlYW0tY29tcGF0LWZpeHR1cmU$z2UAgatnkBTXOJpU20ce7O3HDCj4F840rOFfnn9vQSw";
 export const ADMIN_PASSWORD = "compat-admin";
+const COMPAT_MODEL = "compat-model";
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -149,6 +150,17 @@ export async function startGateway({ databasePath, environment = {} }) {
       auth,
     );
     if (created.status !== 201) throw new Error(`provider creation failed: ${created.text}`);
+    const providerId = JSON.parse(created.text).id;
+    // Clients name the compatibility model, which the provider allows under the
+    // same upstream name, so every forwarded body is the body the client sent.
+    const allowed = await request(
+      adminPort,
+      "POST",
+      `/admin/api/providers/${providerId}/models`,
+      JSON.stringify({ upstream_model: COMPAT_MODEL, cost_ratio: "1" }),
+      auth,
+    );
+    if (allowed.status !== 201) throw new Error(`model allowlisting failed: ${allowed.text}`);
     const issued = await request(
       adminPort,
       "POST",
@@ -156,9 +168,12 @@ export async function startGateway({ databasePath, environment = {} }) {
       JSON.stringify({
         account_id: owner.id,
         name,
-        provider_ids: [JSON.parse(created.text).id],
-        default_provider_id: JSON.parse(created.text).id,
+        provider_ids: [providerId],
+        default_provider_id: providerId,
         status: "enabled",
+        models: [
+          { name: COMPAT_MODEL, is_default: true, provider_model_ids: [JSON.parse(allowed.text).id] },
+        ],
       }),
       auth,
     );

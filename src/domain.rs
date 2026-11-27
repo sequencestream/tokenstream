@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::time::Duration;
@@ -47,11 +47,10 @@ macro_rules! positive_value {
 positive_value!(AccountId);
 positive_value!(ProviderId);
 positive_value!(ApiKeyId);
-positive_value!(ModelAliasId);
+positive_value!(ProviderModelId);
 positive_value!(RequestLogId);
 positive_value!(AccountCursor);
 positive_value!(ApiKeyCursor);
-positive_value!(ModelAliasCursor);
 positive_value!(ProviderCursor);
 positive_value!(RequestLogCursor);
 
@@ -816,18 +815,29 @@ impl ApiKey {
 pub struct ApiKeyBinding {
     pub api_key_id: ApiKeyId,
     pub provider_id: ProviderId,
-    pub position: i64,
+    pub order_seq: i64,
 }
 
 #[derive(Clone, Debug)]
 pub struct ApiKeyWithBindings {
     api_key: ApiKey,
     bindings: Vec<ApiKeyBinding>,
+    models: Vec<ApiKeyModel>,
 }
 
 impl ApiKeyWithBindings {
     pub fn new(api_key: ApiKey, bindings: Vec<ApiKeyBinding>) -> Self {
-        Self { api_key, bindings }
+        Self {
+            api_key,
+            bindings,
+            models: Vec::new(),
+        }
+    }
+
+    /// Attaches the credential's custom models in their stored order.
+    pub fn with_models(mut self, models: Vec<ApiKeyModel>) -> Self {
+        self.models = models;
+        self
     }
 
     pub fn api_key(&self) -> &ApiKey {
@@ -837,6 +847,11 @@ impl ApiKeyWithBindings {
     /// The allowed providers in preference order.
     pub fn bindings(&self) -> &[ApiKeyBinding] {
         &self.bindings
+    }
+
+    /// The caller-facing custom models in their stored order.
+    pub fn models(&self) -> &[ApiKeyModel] {
+        &self.models
     }
 
     /// Whether `provider_id` is one of the allowed providers.
@@ -851,66 +866,141 @@ impl ApiKeyWithBindings {
     }
 }
 
-/// Account-owned configuration for one caller-facing model name.
-///
-/// The stored record stays on the control plane. A request snapshot carries a
-/// [`ModelAliasTable`] projection for the provider that request resolved to,
-/// not this record.
-#[derive(Clone, Debug)]
-pub struct ModelAlias {
-    id: ModelAliasId,
-    account_id: AccountId,
-    name: String,
-    created_at: DateTime<Utc>,
+/// The ratio scale: a stored ratio of this many millionths equals the baseline.
+pub const COST_RATIO_SCALE: i64 = 1_000_000;
+
+/// The largest cost ratio, one million times the baseline, in millionths.
+pub const MAX_COST_RATIO_PPM: i64 = 1_000_000 * COST_RATIO_SCALE;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidCostRatio;
+
+impl fmt::Display for InvalidCostRatio {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "cost ratio must be a positive decimal with at most six fractional digits and at most 1000000",
+        )
+    }
 }
 
-impl ModelAlias {
+impl Error for InvalidCostRatio {}
+
+/// A model's cost relative to the one global baseline model.
+///
+/// The ratio is exact fixed-point: an integer count of millionths. The
+/// baseline model's ratio is exactly one.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CostRatio(i64);
+
+impl CostRatio {
+    pub const BASELINE: Self = Self(COST_RATIO_SCALE);
+
+    pub fn from_ppm(ppm: i64) -> Result<Self, InvalidCostRatio> {
+        if ppm > 0 && ppm <= MAX_COST_RATIO_PPM {
+            Ok(Self(ppm))
+        } else {
+            Err(InvalidCostRatio)
+        }
+    }
+
+    /// Parses a plain decimal such as `1`, `0.25`, or `12.5`.
+    pub fn parse(text: &str) -> Result<Self, InvalidCostRatio> {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty()
+            || whole.len() > 7
+            || fraction.len() > 6
+            || (text.contains('.') && fraction.is_empty())
+            || !digits(whole)
+            || !digits(fraction)
+        {
+            return Err(InvalidCostRatio);
+        }
+        let whole: i64 = whole.parse().map_err(|_| InvalidCostRatio)?;
+        let fraction: i64 = format!("{fraction:0<6}")
+            .parse()
+            .map_err(|_| InvalidCostRatio)?;
+        Self::from_ppm(whole * COST_RATIO_SCALE + fraction)
+    }
+
+    pub fn ppm(self) -> i64 {
+        self.0
+    }
+
+    /// This ratio re-expressed against `baseline`, rounded half away from zero.
+    ///
+    /// `None` means the result leaves the representable range.
+    pub fn rescaled(self, baseline: Self) -> Option<Self> {
+        let numerator = i128::from(self.0) * i128::from(COST_RATIO_SCALE);
+        let denominator = i128::from(baseline.0);
+        let rounded = (numerator * 2 + denominator) / (denominator * 2);
+        i64::try_from(rounded)
+            .ok()
+            .and_then(|ppm| Self::from_ppm(ppm).ok())
+    }
+}
+
+impl fmt::Display for CostRatio {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let whole = self.0 / COST_RATIO_SCALE;
+        let fraction = self.0 % COST_RATIO_SCALE;
+        if fraction == 0 {
+            write!(formatter, "{whole}")
+        } else {
+            let fraction = format!("{fraction:06}");
+            write!(formatter, "{whole}.{}", fraction.trim_end_matches('0'))
+        }
+    }
+}
+
+impl Serialize for CostRatio {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// One upstream model a provider allows, with its cost ratio.
+///
+/// A provider serves only the models configured for it. At most one model
+/// across all providers is the baseline, and its ratio is exactly one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderModel {
+    id: ProviderModelId,
+    provider_id: ProviderId,
+    upstream_model: String,
+    cost_ratio: CostRatio,
+    is_baseline: bool,
+    order_seq: i64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl ProviderModel {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        id: ModelAliasId,
-        account_id: AccountId,
-        name: String,
+        id: ProviderModelId,
+        provider_id: ProviderId,
+        upstream_model: String,
+        cost_ratio: CostRatio,
+        is_baseline: bool,
+        order_seq: i64,
         created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
     ) -> Self {
         Self {
             id,
-            account_id,
-            name,
-            created_at,
-        }
-    }
-
-    pub fn id(&self) -> ModelAliasId {
-        self.id
-    }
-
-    pub fn account_id(&self) -> AccountId {
-        self.account_id
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn created_at(&self) -> DateTime<Utc> {
-        self.created_at
-    }
-}
-
-/// One provider-specific target stored under a model alias.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModelAliasTarget {
-    provider_id: ProviderId,
-    upstream_model: String,
-    position: i64,
-}
-
-impl ModelAliasTarget {
-    pub fn new(provider_id: ProviderId, upstream_model: String, position: i64) -> Self {
-        Self {
             provider_id,
             upstream_model,
-            position,
+            cost_ratio,
+            is_baseline,
+            order_seq,
+            created_at,
+            updated_at,
         }
+    }
+
+    pub fn id(&self) -> ProviderModelId {
+        self.id
     }
 
     pub fn provider_id(&self) -> ProviderId {
@@ -921,39 +1011,103 @@ impl ModelAliasTarget {
         &self.upstream_model
     }
 
-    pub fn position(&self) -> i64 {
-        self.position
+    pub fn cost_ratio(&self) -> CostRatio {
+        self.cost_ratio
+    }
+
+    pub fn is_baseline(&self) -> bool {
+        self.is_baseline
+    }
+
+    pub fn order_seq(&self) -> i64 {
+        self.order_seq
+    }
+
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ModelAliasWithTargets {
-    alias: ModelAlias,
-    targets: Vec<ModelAliasTarget>,
+/// The provider model one custom model resolves to on one provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiKeyModelTarget {
+    provider_id: ProviderId,
+    provider_model_id: ProviderModelId,
+    upstream_model: String,
 }
 
-impl ModelAliasWithTargets {
-    pub fn new(alias: ModelAlias, targets: Vec<ModelAliasTarget>) -> Self {
-        Self { alias, targets }
+impl ApiKeyModelTarget {
+    pub fn new(
+        provider_id: ProviderId,
+        provider_model_id: ProviderModelId,
+        upstream_model: String,
+    ) -> Self {
+        Self {
+            provider_id,
+            provider_model_id,
+            upstream_model,
+        }
     }
 
-    pub fn alias(&self) -> &ModelAlias {
-        &self.alias
+    pub fn provider_id(&self) -> ProviderId {
+        self.provider_id
     }
 
-    pub fn targets(&self) -> &[ModelAliasTarget] {
+    pub fn provider_model_id(&self) -> ProviderModelId {
+        self.provider_model_id
+    }
+
+    pub fn upstream_model(&self) -> &str {
+        &self.upstream_model
+    }
+}
+
+/// One caller-facing model name configured on a credential.
+///
+/// The stored record stays on the control plane. A request snapshot carries a
+/// [`ModelTable`] projection for the provider that request resolved to, not
+/// this record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiKeyModel {
+    name: String,
+    is_default: bool,
+    targets: Vec<ApiKeyModelTarget>,
+}
+
+impl ApiKeyModel {
+    pub fn new(name: String, is_default: bool, targets: Vec<ApiKeyModelTarget>) -> Self {
+        Self {
+            name,
+            is_default,
+            targets,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.is_default
+    }
+
+    /// Targets in their stored order, at most one per provider.
+    pub fn targets(&self) -> &[ApiKeyModelTarget] {
         &self.targets
-    }
-
-    pub fn into_parts(self) -> (ModelAlias, Vec<ModelAliasTarget>) {
-        (self.alias, self.targets)
     }
 }
 
 /// Why a caller-facing model name could not be replaced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelRewriteFailure {
-    /// The name is an alias and the selected provider has no target for it.
+    /// The request names no custom model of its credential, or names none and
+    /// cannot be given the credential's default.
+    NotAllowed,
+    /// The custom model has no target on the selected provider.
     Unavailable,
     /// The top-level model field is not one unambiguous string.
     Invalid,
@@ -962,77 +1116,75 @@ pub enum ModelRewriteFailure {
 impl ModelRewriteFailure {
     /// Stable machine-readable code for this failure.
     ///
-    /// The value is the gateway error code. It carries neither the alias name
+    /// The value is the gateway error code. It carries neither the custom name
     /// nor the upstream model name.
     pub const fn code(self) -> &'static str {
         match self {
-            Self::Unavailable => "model_alias_unavailable",
+            Self::NotAllowed => "model_not_allowed",
+            Self::Unavailable => "model_unavailable",
             Self::Invalid => "invalid_model_field",
         }
     }
 }
 
-/// How a decoded top-level model string relates to the frozen alias table.
+/// How a caller-facing model name relates to the frozen model table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AliasLookup<'a> {
-    /// The string is not an alias for this account.
-    Passthrough,
-    /// The string names an alias that has an upstream model for this provider.
+pub enum ModelLookup<'a> {
+    /// The name is a custom model with an upstream model on this provider.
     Upstream(&'a str),
-    /// The string names an alias that does not target this provider.
+    /// The name is a custom model without a target on this provider.
     Unavailable,
+    /// The name is not a custom model of this credential.
+    NotAllowed,
 }
 
-/// Alias names frozen for the one provider a request already resolved to.
+/// Custom model names frozen for the one provider a request resolved to.
 ///
-/// Available entries map a caller-facing name to that provider's upstream model
-/// name. Unavailable entries are names the account owns that have no target for
-/// this provider. An empty table means the account has no aliases, and the
-/// rewrite adapter does not read the payload.
+/// Each caller-facing name maps to the selected provider's upstream model, or
+/// to nothing when the custom model does not target that provider. Every name
+/// outside the table is refused, so an empty table refuses every model.
 ///
 /// Debug output records only the sizes. The names are application payload and
 /// must not appear in a log line that prints the snapshot.
 #[derive(Clone, Default, Eq, PartialEq)]
-pub struct ModelAliasTable {
-    available: HashMap<String, String>,
-    unavailable: HashSet<String>,
+pub struct ModelTable {
+    entries: HashMap<String, Option<String>>,
+    default: Option<String>,
 }
 
-impl ModelAliasTable {
-    /// Whether the account had no aliases to freeze.
-    pub fn is_empty(&self) -> bool {
-        self.available.is_empty() && self.unavailable.is_empty()
-    }
-
-    pub fn insert_available(&mut self, name: String, upstream: String) {
-        self.unavailable.remove(&name);
-        self.available.insert(name, upstream);
-    }
-
-    pub fn insert_unavailable(&mut self, name: String) {
-        if !self.available.contains_key(&name) {
-            self.unavailable.insert(name);
+impl ModelTable {
+    /// Records one custom model and, when it has one, its upstream model here.
+    pub fn insert(&mut self, name: String, upstream: Option<String>, is_default: bool) {
+        if is_default {
+            self.default = Some(name.clone());
         }
+        self.entries.insert(name, upstream);
     }
 
     /// Resolves one decoded model string against this provider's frozen names.
-    pub fn lookup<'a>(&'a self, name: &str) -> AliasLookup<'a> {
-        if let Some(upstream) = self.available.get(name) {
-            AliasLookup::Upstream(upstream.as_str())
-        } else if self.unavailable.contains(name) {
-            AliasLookup::Unavailable
-        } else {
-            AliasLookup::Passthrough
+    pub fn lookup<'a>(&'a self, name: &str) -> ModelLookup<'a> {
+        match self.entries.get(name) {
+            Some(Some(upstream)) => ModelLookup::Upstream(upstream.as_str()),
+            Some(None) => ModelLookup::Unavailable,
+            None => ModelLookup::NotAllowed,
+        }
+    }
+
+    /// Resolves the credential's default custom model for a request naming none.
+    pub fn default_model(&self) -> ModelLookup<'_> {
+        match &self.default {
+            Some(name) => self.lookup(name),
+            None => ModelLookup::NotAllowed,
         }
     }
 }
 
-impl fmt::Debug for ModelAliasTable {
+impl fmt::Debug for ModelTable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ModelAliasTable")
-            .field("available", &self.available.len())
-            .field("unavailable", &self.unavailable.len())
+            .debug_struct("ModelTable")
+            .field("entries", &self.entries.len())
+            .field("has_default", &self.default.is_some())
             .finish()
     }
 }
@@ -1593,6 +1745,8 @@ pub struct ApiKeyAdminView {
     pub max_concurrent_requests: Option<u32>,
     pub max_requests_per_second: Option<u32>,
     pub max_websockets: Option<u32>,
+    /// Caller-facing custom models; only these names are accepted.
+    pub models: Vec<ApiKeyModelView>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1611,41 +1765,78 @@ impl ApiKeyAdminView {
             max_concurrent_requests: admission.max_concurrent_requests().get(),
             max_requests_per_second: admission.max_requests_per_second().get(),
             max_websockets: admission.max_websockets().get(),
+            models: Vec::new(),
             created_at: api_key.created_at,
+        }
+    }
+
+    pub fn with_models(mut self, models: &[ApiKeyModel]) -> Self {
+        self.models = models.iter().map(ApiKeyModelView::from).collect();
+        self
+    }
+}
+
+impl From<&ApiKeyWithBindings> for ApiKeyAdminView {
+    fn from(value: &ApiKeyWithBindings) -> Self {
+        Self::new(&value.api_key, &value.bindings).with_models(&value.models)
+    }
+}
+
+/// The administration representation of a provider model.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProviderModelView {
+    pub id: i64,
+    pub provider_id: i64,
+    pub upstream_model: String,
+    /// Decimal ratio against the baseline model, as a string to stay exact.
+    pub cost_ratio: CostRatio,
+    pub is_baseline: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<&ProviderModel> for ProviderModelView {
+    fn from(value: &ProviderModel) -> Self {
+        Self {
+            id: value.id.get(),
+            provider_id: value.provider_id.get(),
+            upstream_model: value.upstream_model.clone(),
+            cost_ratio: value.cost_ratio,
+            is_baseline: value.is_baseline,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ModelAliasTargetView {
+pub struct ApiKeyModelTargetView {
     pub provider_id: i64,
+    pub provider_model_id: i64,
     pub upstream_model: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ModelAliasAdminView {
-    pub id: i64,
-    pub account_id: i64,
+pub struct ApiKeyModelView {
     pub name: String,
-    pub targets: Vec<ModelAliasTargetView>,
-    pub created_at: DateTime<Utc>,
+    pub is_default: bool,
+    pub targets: Vec<ApiKeyModelTargetView>,
 }
 
-impl From<&ModelAliasWithTargets> for ModelAliasAdminView {
-    fn from(value: &ModelAliasWithTargets) -> Self {
+impl From<&ApiKeyModel> for ApiKeyModelView {
+    fn from(value: &ApiKeyModel) -> Self {
         Self {
-            id: value.alias.id.get(),
-            account_id: value.alias.account_id.get(),
-            name: value.alias.name.clone(),
+            name: value.name.clone(),
+            is_default: value.is_default,
             targets: value
                 .targets
                 .iter()
-                .map(|target| ModelAliasTargetView {
+                .map(|target| ApiKeyModelTargetView {
                     provider_id: target.provider_id.get(),
+                    provider_model_id: target.provider_model_id.get(),
                     upstream_model: target.upstream_model.clone(),
                 })
                 .collect(),
-            created_at: value.alias.created_at,
         }
     }
 }
@@ -1779,5 +1970,75 @@ mod tests {
         assert!(!json.contains("gateway-secret-hash"));
         assert!(!json.contains("ciphertext"));
         assert!(!json.contains("hash"));
+    }
+
+    #[test]
+    fn a_cost_ratio_is_an_exact_positive_decimal() {
+        for (text, ppm) in [
+            ("1", 1_000_000),
+            ("0.25", 250_000),
+            ("12.5", 12_500_000),
+            ("0.000001", 1),
+            ("1000000", MAX_COST_RATIO_PPM),
+            ("007.10", 7_100_000),
+        ] {
+            assert_eq!(
+                CostRatio::parse(text).map(CostRatio::ppm),
+                Ok(ppm),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "0",
+            "0.0",
+            "0.0000001",
+            "1.",
+            ".5",
+            "-1",
+            "+1",
+            "1e3",
+            " 1",
+            "1,5",
+            "1000000.000001",
+            "99999999",
+        ] {
+            assert_eq!(CostRatio::parse(text), Err(InvalidCostRatio), "{text:?}");
+        }
+        assert_eq!(CostRatio::from_ppm(0), Err(InvalidCostRatio));
+        assert_eq!(
+            CostRatio::from_ppm(MAX_COST_RATIO_PPM + 1),
+            Err(InvalidCostRatio)
+        );
+    }
+
+    #[test]
+    fn a_cost_ratio_displays_and_serializes_as_its_shortest_decimal() {
+        for (ppm, text) in [
+            (1_000_000, "1"),
+            (250_000, "0.25"),
+            (12_500_000, "12.5"),
+            (1, "0.000001"),
+        ] {
+            let ratio = CostRatio::from_ppm(ppm).expect("valid ratio");
+            assert_eq!(ratio.to_string(), text);
+            assert_eq!(CostRatio::parse(text), Ok(ratio));
+            assert_eq!(
+                serde_json::to_string(&ratio).expect("serializable"),
+                format!("\"{text}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn rescaling_divides_by_the_new_baseline_and_rounds_half_up() {
+        let ratio = |text| CostRatio::parse(text).expect("valid ratio");
+        assert_eq!(ratio("2").rescaled(ratio("4")), Some(ratio("0.5")));
+        assert_eq!(ratio("4").rescaled(ratio("4")), Some(CostRatio::BASELINE));
+        assert_eq!(ratio("1").rescaled(ratio("0.5")), Some(ratio("2")));
+        assert_eq!(ratio("1").rescaled(ratio("3")), Some(ratio("0.333333")));
+        assert_eq!(ratio("2").rescaled(ratio("3")), Some(ratio("0.666667")));
+        assert_eq!(ratio("0.000001").rescaled(ratio("3")), None);
+        assert_eq!(ratio("1000000").rescaled(ratio("0.5")), None);
     }
 }

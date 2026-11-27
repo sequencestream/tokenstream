@@ -1,5 +1,6 @@
-import type { ApiKey, ApiKeyAdmissionWrite } from '../api/client.ts'
+import type { ApiKey, ApiKeyAdmissionWrite, ApiKeyModelWrite } from '../api/client.ts'
 import type { MessagePath } from '../locale/en.ts'
+import { modelDraftsFor, type CustomModelDraft } from './models.ts'
 
 /**
  * The credential edit, as the page holds it.
@@ -17,6 +18,7 @@ export interface CredentialEditDraft {
   /** Bound providers in preference order, most preferred first. */
   provider_ids: number[]
   default_provider_id: number | null
+  models: CustomModelDraft[]
   bounds: {
     max_concurrent_requests: string
     max_requests_per_second: string
@@ -37,6 +39,7 @@ export function editDraftFor(key: ApiKey): CredentialEditDraft {
     expires_at: expiryDraft(key.expires_at),
     provider_ids: [...key.provider_ids],
     default_provider_id: key.default_provider_id,
+    models: modelDraftsFor(key.models),
     bounds: {
       max_concurrent_requests: draftFor(key.max_concurrent_requests),
       max_requests_per_second: draftFor(key.max_requests_per_second),
@@ -146,18 +149,21 @@ export function toggleProvider(
  *
  * The provider set is always named, because the page edits it in order and a
  * reordered set is not expressible as "no change". Bounds are named together
- * for the same reason they are stored together.
+ * for the same reason they are stored together, and the custom models are named
+ * because a provider change can move their targets.
  */
 export function changeSetFor(
   draft: CredentialEditDraft,
   expiresAt: string | null,
   bounds: ApiKeyAdmissionWrite,
+  models: ApiKeyModelWrite[],
 ): {
   name: string
   status: 'enabled' | 'disabled'
   expires_at: string | null
   provider_ids: number[]
   default_provider_id: number | null
+  models: ApiKeyModelWrite[]
   admission: ApiKeyAdmissionWrite
 } {
   return {
@@ -166,6 +172,7 @@ export function changeSetFor(
     expires_at: expiresAt,
     provider_ids: [...draft.provider_ids],
     default_provider_id: draft.default_provider_id,
+    models,
     admission: bounds,
   }
 }

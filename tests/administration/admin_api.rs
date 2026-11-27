@@ -185,6 +185,43 @@ async fn create_user(
     (id, password)
 }
 
+/// Allows `upstream` on a provider through the API and returns the model ID.
+async fn allow_model(
+    api: &AdminApi<SqliteDatabase, AesGcmCipher, Argon2GatewaySecretVerifier>,
+    cookie: &str,
+    csrf: &str,
+    provider_id: i64,
+    upstream: &str,
+) -> i64 {
+    let (status, _, created) = send(
+        api,
+        request(
+            Method::POST,
+            &format!("/admin/api/providers/{provider_id}/models"),
+            json!({"upstream_model": upstream, "cost_ratio": "1"}),
+            Some(cookie),
+            Some(csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "allow a model: {created}");
+    created["id"].as_i64().expect("provider model ID")
+}
+
+/// One default custom model that targets a same-named model on each provider.
+async fn test_models(
+    api: &AdminApi<SqliteDatabase, AesGcmCipher, Argon2GatewaySecretVerifier>,
+    cookie: &str,
+    csrf: &str,
+    provider_ids: &[i64],
+) -> Value {
+    let mut targets = Vec::new();
+    for provider_id in provider_ids {
+        targets.push(allow_model(api, cookie, csrf, *provider_id, "test-model").await);
+    }
+    json!([{"name": "test-model", "is_default": true, "provider_model_ids": targets}])
+}
+
 #[tokio::test]
 async fn sessions_require_valid_password_csrf_and_reject_expired_or_revoked_access() {
     let (api, _, _directory) = api(Duration::from_millis(20)).await;
@@ -463,6 +500,7 @@ async fn provider_and_log_endpoints_enforce_redaction_cursor_and_filter_contract
             .get(),
     )
     .expect("positive account ID");
+    let models = test_models(&api, &cookie, &csrf, &[provider_id]).await;
     let (status, _, issued) = send(
         &api,
         request(
@@ -473,7 +511,8 @@ async fn provider_and_log_endpoints_enforce_redaction_cursor_and_filter_contract
                 "name": "ci",
                 "provider_ids": [provider_id],
                 "default_provider_id": provider_id,
-                "status": "enabled"
+                "status": "enabled",
+                "models": models
             }),
             Some(&cookie),
             Some(&csrf),
@@ -745,6 +784,7 @@ async fn accounts_and_credentials_are_role_scoped_and_never_return_a_secret() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    let models = test_models(&api, &cookie, &csrf, &[provider_id]).await;
     let (status, _, issued) = send(
         &api,
         request(
@@ -755,7 +795,8 @@ async fn accounts_and_credentials_are_role_scoped_and_never_return_a_secret() {
                 "name": "ci",
                 "provider_ids": [provider_id],
                 "default_provider_id": provider_id,
-                "status": "enabled"
+                "status": "enabled",
+                "models": models
             }),
             Some(&user_cookie),
             Some(&user_csrf),
@@ -1001,6 +1042,9 @@ async fn edit_fixture() -> EditFixture {
     let owner = sign_in_as(&api, "owner", &owner_password).await;
     let other = sign_in_as(&api, "other", &other_password).await;
 
+    // The custom model targets only the provider every edit below keeps, so
+    // replacing the provider set never strands a target.
+    let models = test_models(&api, &admin_cookie, &admin_csrf, &provider_ids[1..2]).await;
     let (status, _, issued) = send(
         &api,
         request(
@@ -1012,6 +1056,7 @@ async fn edit_fixture() -> EditFixture {
                 "provider_ids": provider_ids,
                 "default_provider_id": provider_ids[0],
                 "status": "enabled",
+                "models": models,
                 "max_concurrent_requests": 10,
                 "max_requests_per_second": 20,
                 "max_websockets": 30
@@ -1544,302 +1589,347 @@ async fn an_edit_requires_a_csrf_token_and_an_identifiable_path() {
     assert_eq!(response["error"]["code"], "invalid_request");
     assert_eq!(read_key(&fixture, &fixture.owner.0).await, before);
 }
-#[tokio::test]
-async fn model_alias_api_enforces_ownership_validation_and_cursor_contracts() {
-    let (api, _, _directory) = api(Duration::from_secs(60)).await;
-    let (admin_cookie, admin_csrf) = sign_in(&api).await;
-    let (first_user_id, first_password) =
-        create_user(&api, &admin_cookie, &admin_csrf, "alias-owner").await;
-    let (second_user_id, second_password) =
-        create_user(&api, &admin_cookie, &admin_csrf, "alias-other").await;
-
+async fn create_provider(
+    api: &AdminApi<SqliteDatabase, AesGcmCipher, Argon2GatewaySecretVerifier>,
+    cookie: &str,
+    csrf: &str,
+    name: &str,
+) -> i64 {
     let (status, _, provider) = send(
-        &api,
+        api,
         request(
             Method::POST,
             "/admin/api/providers",
             json!({
-                "name": "alias-provider",
+                "name": name,
                 "protocol_type": "openai",
                 "endpoint": "https://api.example.com",
                 "upstream_api_key": "upstream-secret",
                 "status": "enabled"
             }),
+            Some(cookie),
+            Some(csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    provider["id"].as_i64().expect("provider ID")
+}
+
+#[tokio::test]
+async fn provider_models_are_administrator_writes_and_rescale_with_the_baseline() {
+    let (api, _, _directory) = api(Duration::from_secs(60)).await;
+    let (admin_cookie, admin_csrf) = sign_in(&api).await;
+    let (_, user_password) = create_user(&api, &admin_cookie, &admin_csrf, "model-reader").await;
+    let (user_cookie, user_csrf) = sign_in_as(&api, "model-reader", &user_password).await;
+    let provider_id = create_provider(&api, &admin_cookie, &admin_csrf, "model-provider").await;
+    let other_provider = create_provider(&api, &admin_cookie, &admin_csrf, "model-other").await;
+    let models = format!("/admin/api/providers/{provider_id}/models");
+
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::POST,
+            &models,
+            json!({"upstream_model": "gpt-5.2", "cost_ratio": "2"}),
+            Some(&user_cookie),
+            Some(&user_csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a user cannot allow models");
+
+    let (status, headers, cheap) = send(
+        &api,
+        request(
+            Method::POST,
+            &models,
+            json!({"upstream_model": " gpt-5.2-mini ", "cost_ratio": 0.5}),
             Some(&admin_cookie),
             Some(&admin_csrf),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let provider_id = provider["id"].as_i64().expect("provider ID");
-
-    let (first_cookie, first_csrf) = sign_in_as(&api, "alias-owner", &first_password).await;
-    let (second_cookie, second_csrf) = sign_in_as(&api, "alias-other", &second_password).await;
-
-    let create_body = json!({
-        "account_id": first_user_id,
-        "name": " coding ",
-        "targets": [{"provider_id": provider_id, "upstream_model": " model-a "}]
-    });
-    let (status, _, _) = send(
-        &api,
-        request(
-            Method::POST,
-            "/admin/api/model-aliases",
-            create_body.clone(),
-            Some(&first_cookie),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "writes require CSRF");
-
-    let (status, headers, created) = send(
-        &api,
-        request(
-            Method::POST,
-            "/admin/api/model-aliases",
-            create_body,
-            Some(&first_cookie),
-            Some(&first_csrf),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::CREATED, "{cheap}");
     assert_eq!(
         headers.get(CACHE_CONTROL).expect("cache policy"),
         "no-store"
     );
-    assert_eq!(created["account_id"], first_user_id);
-    assert_eq!(created["name"], "coding");
-    assert_eq!(created["targets"][0]["upstream_model"], "model-a");
-    let alias_id = created["id"].as_i64().expect("alias ID");
-
-    let (status, _, body) = send(
+    assert_eq!(cheap["upstream_model"], "gpt-5.2-mini");
+    assert_eq!(cheap["cost_ratio"], "0.5");
+    assert_eq!(cheap["is_baseline"], false);
+    let cheap_id = cheap["id"].as_i64().expect("model ID");
+    let (status, _, reference) = send(
         &api,
         request(
             Method::POST,
-            "/admin/api/model-aliases",
-            json!({
-                "account_id": second_user_id,
-                "name": "forbidden",
-                "targets": [{"provider_id": provider_id, "upstream_model": "model-b"}]
-            }),
-            Some(&first_cookie),
-            Some(&first_csrf),
+            &models,
+            json!({"upstream_model": "gpt-5.2", "cost_ratio": "2"}),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "forbidden");
+    assert_eq!(status, StatusCode::CREATED, "{reference}");
+    let reference_id = reference["id"].as_i64().expect("model ID");
 
+    for (body, code) in [
+        (
+            json!({"upstream_model": "gpt-5.2", "cost_ratio": "1"}),
+            "provider_model_conflict",
+        ),
+        (
+            json!({"upstream_model": "zero", "cost_ratio": "0"}),
+            "invalid_request",
+        ),
+        (
+            json!({"upstream_model": "precise", "cost_ratio": "0.0000001"}),
+            "invalid_request",
+        ),
+        (
+            json!({"upstream_model": " ", "cost_ratio": "1"}),
+            "invalid_request",
+        ),
+    ] {
+        let (_, _, refused) = send(
+            &api,
+            request(
+                Method::POST,
+                &models,
+                body.clone(),
+                Some(&admin_cookie),
+                Some(&admin_csrf),
+            ),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], code, "{body}");
+    }
+
+    let (status, _, listed) = send(
+        &api,
+        request(Method::GET, &models, Value::Null, Some(&user_cookie), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "every account reads the allowlist");
+    let names: Vec<_> = listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["upstream_model"].as_str().expect("name").to_owned())
+        .collect();
+    assert_eq!(names, ["gpt-5.2-mini", "gpt-5.2"]);
+
+    // A model is addressed under its own provider only.
     let (status, _, body) = send(
         &api,
         request(
+            Method::PATCH,
+            &format!("/admin/api/providers/{other_provider}/models/{cheap_id}"),
+            json!({"cost_ratio": "1"}),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "provider_model_not_found");
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::PATCH,
+            &format!("{models}/{cheap_id}"),
+            json!({}),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, baseline) = send(
+        &api,
+        request(
             Method::GET,
-            "/admin/api/model-aliases?limit=1",
+            "/admin/api/cost-baseline",
             Value::Null,
-            Some(&first_cookie),
+            Some(&user_cookie),
             None,
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"].as_array().expect("items").len(), 1);
-    assert_eq!(body["items"][0]["id"], alias_id);
-
-    for path in [
-        format!("/admin/api/model-aliases/{alias_id}"),
-        format!("/admin/api/model-aliases?account_id={first_user_id}"),
-    ] {
-        let (status, _, body) = send(
-            &api,
-            request(Method::GET, &path, Value::Null, Some(&second_cookie), None),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-        assert_eq!(body["error"]["code"], "forbidden");
-    }
-
-    let (status, _, updated) = send(
+    assert_eq!(baseline["baseline"], Value::Null);
+    let (status, _, _) = send(
         &api,
         request(
-            Method::PATCH,
-            &format!("/admin/api/model-aliases/{alias_id}"),
-            json!({
-                "name": "coding-next",
-                "targets": [{"provider_id": provider_id, "upstream_model": "model-next"}]
-            }),
-            Some(&first_cookie),
-            Some(&first_csrf),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["name"], "coding-next");
-    assert_eq!(updated["targets"][0]["upstream_model"], "model-next");
-
-    let (status, _, body) = send(
-        &api,
-        request(
-            Method::PATCH,
-            &format!("/admin/api/model-aliases/{alias_id}"),
-            json!({}),
-            Some(&first_cookie),
-            Some(&first_csrf),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_request");
-
-    let (status, _, body) = send(
-        &api,
-        request(
-            Method::POST,
-            "/admin/api/model-aliases",
-            json!({
-                "account_id": second_user_id,
-                "name": "coding-next",
-                "targets": [{"provider_id": provider_id, "upstream_model": "other-model"}]
-            }),
-            Some(&second_cookie),
-            Some(&second_csrf),
+            Method::PUT,
+            "/admin/api/cost-baseline",
+            json!({"provider_model_id": reference_id}),
+            Some(&user_cookie),
+            Some(&user_csrf),
         ),
     )
     .await;
     assert_eq!(
         status,
-        StatusCode::CREATED,
-        "same name in another account: {body}"
+        StatusCode::FORBIDDEN,
+        "a user cannot move the baseline"
     );
-
-    let (status, _, body) = send(
+    let (status, _, baseline) = send(
         &api,
         request(
-            Method::POST,
-            "/admin/api/model-aliases",
-            json!({
-                "account_id": first_user_id,
-                "name": "bad-targets",
-                "targets": [
-                    {"provider_id": provider_id, "upstream_model": "one"},
-                    {"provider_id": provider_id, "upstream_model": "two"}
-                ]
-            }),
-            Some(&first_cookie),
-            Some(&first_csrf),
+            Method::PUT,
+            "/admin/api/cost-baseline",
+            json!({"provider_model_id": reference_id}),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(status, StatusCode::OK, "{baseline}");
+    assert_eq!(baseline["baseline"]["id"], reference_id);
+    assert_eq!(baseline["baseline"]["cost_ratio"], "1");
 
+    let (_, _, listed) = send(
+        &api,
+        request(Method::GET, &models, Value::Null, Some(&admin_cookie), None),
+    )
+    .await;
+    assert_eq!(listed["items"][0]["cost_ratio"], "0.25");
+    assert_eq!(listed["items"][1]["is_baseline"], true);
+
+    for (method, body, code) in [
+        (Method::DELETE, Value::Null, "provider_model_baseline"),
+        (
+            Method::PATCH,
+            json!({"cost_ratio": "3"}),
+            "provider_model_baseline",
+        ),
+    ] {
+        let (status, _, refused) = send(
+            &api,
+            request(
+                method,
+                &format!("{models}/{reference_id}"),
+                body,
+                Some(&admin_cookie),
+                Some(&admin_csrf),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"]["code"], code);
+    }
     let (status, _, _) = send(
         &api,
         request(
             Method::DELETE,
-            &format!("/admin/api/model-aliases/{alias_id}"),
+            &format!("{models}/{cheap_id}"),
             Value::Null,
-            Some(&first_cookie),
-            Some(&first_csrf),
+            Some(&admin_cookie),
+            Some(&admin_csrf),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _, body) = send(
-        &api,
-        request(
-            Method::GET,
-            &format!("/admin/api/model-aliases/{alias_id}"),
-            Value::Null,
-            Some(&admin_cookie),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "model_alias_not_found");
 }
 
 #[tokio::test]
-async fn a_model_alias_reference_blocks_deletion_and_names_itself_in_the_conflict() {
+async fn custom_models_are_validated_and_hold_their_targets() {
     let (api, _, _directory) = api(Duration::from_secs(60)).await;
     let (admin_cookie, admin_csrf) = sign_in(&api).await;
     let (owner_id, owner_password) =
-        create_user(&api, &admin_cookie, &admin_csrf, "alias-ref-owner").await;
+        create_user(&api, &admin_cookie, &admin_csrf, "model-owner").await;
+    let first = create_provider(&api, &admin_cookie, &admin_csrf, "custom-first").await;
+    let second = create_provider(&api, &admin_cookie, &admin_csrf, "custom-second").await;
+    let outside = create_provider(&api, &admin_cookie, &admin_csrf, "custom-outside").await;
+    let codex = allow_model(&api, &admin_cookie, &admin_csrf, first, "gpt-5.2-codex").await;
+    let mini = allow_model(&api, &admin_cookie, &admin_csrf, first, "gpt-5.2-mini").await;
+    let sonnet = allow_model(&api, &admin_cookie, &admin_csrf, second, "claude-sonnet").await;
+    let stray = allow_model(&api, &admin_cookie, &admin_csrf, outside, "stray").await;
+    let (owner_cookie, owner_csrf) = sign_in_as(&api, "model-owner", &owner_password).await;
 
-    let (status, _, provider) = send(
-        &api,
+    let issue = |models: Value| {
         request(
             Method::POST,
-            "/admin/api/providers",
-            json!({
-                "name": "alias-ref-provider",
-                "protocol_type": "openai",
-                "endpoint": "https://api.example.com",
-                "upstream_api_key": "upstream-secret",
-                "status": "enabled"
-            }),
-            Some(&admin_cookie),
-            Some(&admin_csrf),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{provider}");
-    let provider_id = provider["id"].as_i64().expect("provider ID");
-
-    let (owner_cookie, owner_csrf) = sign_in_as(&api, "alias-ref-owner", &owner_password).await;
-    let (status, _, created) = send(
-        &api,
-        request(
-            Method::POST,
-            "/admin/api/model-aliases",
+            "/admin/api/api-keys",
             json!({
                 "account_id": owner_id,
-                "name": "referencing-alias",
-                "targets": [{"provider_id": provider_id, "upstream_model": "model-a"}]
+                "name": "custom",
+                "provider_ids": [first, second],
+                "status": "enabled",
+                "models": models
             }),
             Some(&owner_cookie),
             Some(&owner_csrf),
+        )
+    };
+    for (models, status, code) in [
+        (json!([]), StatusCode::BAD_REQUEST, "invalid_request"),
+        (
+            json!([{"name": "coding", "provider_model_ids": [codex]}]),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
         ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let alias_id = created["id"].as_i64().expect("alias ID");
+        (
+            json!([
+                {"name": "coding", "is_default": true, "provider_model_ids": [codex]},
+                {"name": "chat", "is_default": true, "provider_model_ids": [sonnet]}
+            ]),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!([{"name": "coding", "is_default": true, "provider_model_ids": [codex, mini]}]),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!([{"name": "coding", "is_default": true, "provider_model_ids": []}]),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!([{"name": "coding", "is_default": true, "provider_model_ids": [stray]}]),
+            StatusCode::BAD_REQUEST,
+            "model_target_outside_providers",
+        ),
+        (
+            json!([{"name": "coding", "is_default": true, "provider_model_ids": [i64::MAX]}]),
+            StatusCode::NOT_FOUND,
+            "provider_model_not_found",
+        ),
+    ] {
+        let (actual, _, body) = send(&api, issue(models.clone())).await;
+        assert_eq!(actual, status, "{models}: {body}");
+        assert_eq!(body["error"]["code"], code, "{models}");
+    }
 
-    // An alias is a real reference, so it must block a provider deletion just
-    // as a request log does, and the conflict must say so rather than sending an
-    // operator to delete logs that may not exist.
-    let (status, headers, conflict) = send(
+    let (status, _, issued) = send(
         &api,
-        request(
-            Method::DELETE,
-            &format!("/admin/api/providers/{provider_id}"),
-            Value::Null,
-            Some(&admin_cookie),
-            Some(&admin_csrf),
-        ),
+        issue(json!([
+            {"name": " coding ", "is_default": true, "provider_model_ids": [codex, sonnet]},
+            {"name": "fast", "provider_model_ids": [mini]}
+        ])),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let view = &issued["api_key"];
+    assert_eq!(view["models"][0]["name"], "coding");
+    assert_eq!(view["models"][0]["is_default"], true);
     assert_eq!(
-        headers.get(CACHE_CONTROL).expect("cache policy"),
-        "no-store"
+        view["models"][0]["targets"][1]["upstream_model"],
+        "claude-sonnet"
     );
-    assert_eq!(conflict["error"]["code"], "provider_in_use");
-    let message = conflict["error"]["message"].as_str().expect("message");
-    assert!(
-        message.contains("model alias"),
-        "the conflict must name what references the provider: {message}"
-    );
+    assert_eq!(view["models"][1]["is_default"], false);
+    let key_id = view["id"].as_i64().expect("credential ID");
 
-    // The same holds for the owning account, which an alias also references.
+    // A targeted model and a targeted provider stay in place.
     let (status, _, conflict) = send(
         &api,
         request(
             Method::DELETE,
-            &format!("/admin/api/accounts/{owner_id}"),
+            &format!("/admin/api/providers/{first}/models/{mini}"),
             Value::Null,
             Some(&admin_cookie),
             Some(&admin_csrf),
@@ -1847,32 +1937,43 @@ async fn a_model_alias_reference_blocks_deletion_and_names_itself_in_the_conflic
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(conflict["error"]["code"], "in_use");
-    let message = conflict["error"]["message"].as_str().expect("message");
-    assert!(
-        message.contains("model alias"),
-        "the conflict must name what references the account: {message}"
-    );
-
-    // Removing the alias releases both references.
-    let (status, _, _) = send(
+    assert_eq!(conflict["error"]["code"], "provider_model_in_use");
+    let (status, _, conflict) = send(
         &api,
         request(
-            Method::DELETE,
-            &format!("/admin/api/model-aliases/{alias_id}"),
-            Value::Null,
+            Method::PATCH,
+            &format!("/admin/api/api-keys/{key_id}"),
+            json!({"provider_ids": [second]}),
             Some(&owner_cookie),
             Some(&owner_csrf),
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(conflict["error"]["code"], "model_target_outside_providers");
 
+    let (status, _, edited) = send(
+        &api,
+        request(
+            Method::PATCH,
+            &format!("/admin/api/api-keys/{key_id}"),
+            json!({
+                "provider_ids": [second],
+                "models": [{"name": "chat", "is_default": true, "provider_model_ids": [sonnet]}]
+            }),
+            Some(&owner_cookie),
+            Some(&owner_csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["models"].as_array().expect("models").len(), 1);
+    assert_eq!(edited["models"][0]["name"], "chat");
     let (status, _, _) = send(
         &api,
         request(
             Method::DELETE,
-            &format!("/admin/api/providers/{provider_id}"),
+            &format!("/admin/api/providers/{first}/models/{mini}"),
             Value::Null,
             Some(&admin_cookie),
             Some(&admin_csrf),
@@ -1935,6 +2036,7 @@ async fn credential_debug_changes_admission_without_rerouting_or_persisting() {
     }
     let primary = provider_ids[0];
     let standby = provider_ids[1];
+    let models = test_models(&api, &cookie, &csrf, &[primary, standby]).await;
     let (status, _, issued) = send(
         &api,
         request(
@@ -1945,7 +2047,8 @@ async fn credential_debug_changes_admission_without_rerouting_or_persisting() {
                 "name": "debug",
                 "provider_ids": [primary, standby],
                 "default_provider_id": primary,
-                "status": "enabled"
+                "status": "enabled",
+                "models": models
             }),
             Some(&cookie),
             Some(&csrf),
@@ -2168,6 +2271,50 @@ async fn credential_debug_changes_admission_without_rerouting_or_persisting() {
     assert_eq!(restored["strategy"], "forward");
     assert_eq!(restored["selected_provider_id"], standby);
     assert_eq!(restored["attempted_provider_ids"], json!([standby]));
+
+    let primary_target = issued["api_key"]["models"][0]["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .find(|target| target["provider_id"] == primary)
+        .expect("primary target")["provider_model_id"]
+        .clone();
+    let (status, _, narrowed) = send(
+        &api,
+        request(
+            Method::PATCH,
+            &format!("/admin/api/api-keys/{key_id}"),
+            json!({"models": [{
+                "name": "primary-only",
+                "is_default": true,
+                "provider_model_ids": [primary_target]
+            }]}),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{narrowed}");
+    let (status, _, unmapped) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "provider_id": standby,
+                "message": "hello",
+                "conditions": [{"provider_id": standby, "condition": "normal"}]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unmapped}");
+    assert_eq!(unmapped["strategy"], "forward");
+    assert_eq!(unmapped["upstream_error"], "model_unavailable");
+    assert_eq!(unmapped["contacted_upstream"], false);
+    assert_eq!(unmapped["reply"], Value::Null);
 
     let (status, _, _) = send(
         &api,

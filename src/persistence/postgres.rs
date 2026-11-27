@@ -2,39 +2,48 @@ use std::io;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Executor, PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{Executor, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 
 use super::time::to_epoch_micros;
 use super::{
     AccountListRequest, AccountPage, AccountRepository, AccountRow, AccountUpdate,
-    AliasResolutionRow, ApiKeyBindingRow, ApiKeyListRequest, ApiKeyPage, ApiKeyRepository,
-    ApiKeyRow, ApiKeyUpdate, DatabaseBounds, HealthOutcome, MAX_MODEL_ALIASES_PER_ACCOUNT,
-    ModelAliasListRequest, ModelAliasPage, ModelAliasRepository, ModelAliasRow,
-    ModelAliasTargetRow, ModelAliasUpdate, NewAccount, NewApiKey, NewModelAlias, NewProvider,
-    ProviderListRequest, ProviderPage, ProviderRepository, ProviderRow, ProviderUpdate,
+    ApiKeyBindingRow, ApiKeyListRequest, ApiKeyModelRow, ApiKeyPage, ApiKeyRepository, ApiKeyRow,
+    ApiKeyUpdate, DatabaseBounds, HealthOutcome, MAX_API_KEY_MODELS, MAX_PROVIDER_MODELS,
+    ModelResolutionRow, NewAccount, NewApiKey, NewApiKeyModel, NewProvider, NewProviderModel,
+    PROVIDER_MODEL_COLUMNS, ProviderListRequest, ProviderModelRepository, ProviderModelRow,
+    ProviderModelUpdate, ProviderPage, ProviderRepository, ProviderRow, ProviderUpdate,
     RepositoryError, RequestLogCompleted, RequestLogPage, RequestLogQuery, RequestLogRepository,
     RequestLogRow, RequestLogStarted, RequestLogWrite, account_status_value, admission_count,
-    api_key_status_value, diagnostic_error_kind, health_name, model_alias_table_from_rows,
-    probe_columns, protocol_value, role_value, status_value, timed, transport_value,
+    api_key_models_from_rows, api_key_status_value, diagnostic_error_kind, health_name,
+    model_table_from_rows, probe_columns, protocol_value, role_value, status_value, targets_within,
+    timed, transport_value, within,
 };
 use crate::MigrationRunner;
 use crate::domain::{
-    Account, AccountId, ApiKeyBinding, ApiKeyId, ApiKeyWithBindings, GatewayKeyId, ModelAliasId,
-    ModelAliasTarget, ModelAliasWithTargets, PasswordHash, Provider, ProviderHealthState,
-    ProviderId,
+    Account, AccountId, ApiKey, ApiKeyBinding, ApiKeyId, ApiKeyModel, ApiKeyWithBindings,
+    COST_RATIO_SCALE, CostRatio, GatewayKeyId, MAX_COST_RATIO_PPM, PasswordHash, Provider,
+    ProviderHealthState, ProviderId, ProviderModel, ProviderModelId,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
-/// Deadline for one statement that runs inside a caller's transaction.
-///
-/// A transaction already holds its pooled connection, so this bounds the
-/// statement rather than an acquisition, and matches the connection's own busy
-/// timeout. A rollback releases the connection immediately.
-const BINDING_WRITE_DEADLINE: Duration = Duration::from_secs(5);
-
 const WRITE_OPERATION: crate::diagnostics::RepositoryOperation =
     crate::diagnostics::RepositoryOperation::WriteQuery;
+
+/// Inserts a request log only while its account, credential, and provider exist.
+///
+/// The schema declares no foreign keys. Each referenced row is key-share
+/// locked by the same statement, so a concurrent delete either waits for this
+/// insert or wins first and leaves no row to write. No row written means a
+/// missing reference.
+const INSERT_REQUEST_LOG: &str = "INSERT INTO ts_request_log (
+         request_id, account_id, api_key_id, provider_id, protocol_type,
+         transport_type, path, start_time
+     )
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8
+     WHERE EXISTS (SELECT 1 FROM ts_account WHERE id = $2 FOR KEY SHARE)
+       AND EXISTS (SELECT 1 FROM ts_api_key WHERE id = $3 FOR KEY SHARE)
+       AND EXISTS (SELECT 1 FROM ts_provider WHERE id = $4 FOR KEY SHARE)";
 
 #[derive(Clone, Debug)]
 pub struct PostgresDatabase {
@@ -137,23 +146,21 @@ impl PostgresDatabase {
         for event in events {
             match event {
                 RequestLogWrite::Started(event) => {
-                    sqlx::query(
-                        "INSERT INTO ts_request_log (
-                             request_id, account_id, api_key_id, provider_id, protocol_type,
-                             transport_type, path, start_time
-                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    )
-                    .bind(event.request_id().as_str())
-                    .bind(event.account_id().get())
-                    .bind(event.api_key_id().get())
-                    .bind(event.provider_id().get())
-                    .bind(protocol_value(event.protocol_type()))
-                    .bind(transport_value(event.transport_type()))
-                    .bind(event.path())
-                    .bind(to_epoch_micros(event.start_time()))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+                    let result = sqlx::query(INSERT_REQUEST_LOG)
+                        .bind(event.request_id().as_str())
+                        .bind(event.account_id().get())
+                        .bind(event.api_key_id().get())
+                        .bind(event.provider_id().get())
+                        .bind(protocol_value(event.protocol_type()))
+                        .bind(transport_value(event.transport_type()))
+                        .bind(event.path())
+                        .bind(to_epoch_micros(event.start_time()))
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+                    if result.rows_affected() == 0 {
+                        return Err(RepositoryError::NotFound);
+                    }
                 }
                 RequestLogWrite::Completed(event) => {
                     sqlx::query(
@@ -403,26 +410,46 @@ impl ProviderRepository for PostgresDatabase {
         .into_provider()
     }
 
+    /// Deletes a provider that nothing references, together with its models.
+    ///
+    /// The provider row is locked first. Every writer that adds a reference
+    /// key-share locks the same row, so the checks below cannot race a new one.
     async fn delete(&self, id: ProviderId) -> Result<(), RepositoryError> {
-        let result = timed(
-            self.admin_timeout,
-            sqlx::query("DELETE FROM ts_provider WHERE id = $1")
-                .bind(id.get())
-                .execute(&self.shared),
-        )
-        .await
-        .map_err(|error| {
-            if is_reference_violation(&error) {
-                RepositoryError::ProviderInUse
-            } else {
-                map_write_storage_error(error)
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            if !exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_provider WHERE id = $1 FOR UPDATE",
+                id.get(),
+            )
+            .await?
+            {
+                return Err(RepositoryError::NotFound);
             }
-        })?;
-        if result.rows_affected() == 0 {
-            Err(RepositoryError::NotFound)
-        } else {
-            Ok(())
-        }
+            for reference in [
+                "SELECT 1 FROM ts_api_key_provider WHERE provider_id = $1 LIMIT 1",
+                "SELECT 1 FROM ts_api_key_model_target WHERE provider_id = $1 LIMIT 1",
+                "SELECT 1 FROM ts_request_log WHERE provider_id = $1 LIMIT 1",
+                "SELECT 1 FROM ts_provider_model WHERE provider_id = $1 AND is_baseline = TRUE",
+            ] {
+                if exists(&mut transaction, reference, id.get()).await? {
+                    return Err(RepositoryError::ProviderInUse);
+                }
+            }
+            for statement in [
+                "DELETE FROM ts_provider_model WHERE provider_id = $1",
+                "DELETE FROM ts_legacy_gateway_key WHERE provider_id = $1",
+                "DELETE FROM ts_provider WHERE id = $1",
+            ] {
+                sqlx::query(statement)
+                    .bind(id.get())
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(map_write_storage_error)?;
+            }
+            transaction.commit().await.map_err(map_transaction_error)
+        })
+        .await
     }
 
     /// Moves a provider between health states, only from the state the caller
@@ -467,26 +494,24 @@ impl ProviderRepository for PostgresDatabase {
 
 impl RequestLogRepository for PostgresDatabase {
     async fn insert_started(&self, event: RequestLogStarted) -> Result<(), RepositoryError> {
-        timed(
+        let result = timed(
             self.log_timeout,
-            sqlx::query(
-                "INSERT INTO ts_request_log (
-                 request_id, account_id, api_key_id, provider_id, protocol_type,
-                 transport_type, path, start_time
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind(event.request_id.as_str())
-            .bind(event.account_id.get())
-            .bind(event.api_key_id.get())
-            .bind(event.provider_id.get())
-            .bind(protocol_value(event.protocol_type))
-            .bind(transport_value(event.transport_type))
-            .bind(event.path)
-            .bind(to_epoch_micros(event.start_time))
-            .execute(&self.shared),
+            sqlx::query(INSERT_REQUEST_LOG)
+                .bind(event.request_id.as_str())
+                .bind(event.account_id.get())
+                .bind(event.api_key_id.get())
+                .bind(event.provider_id.get())
+                .bind(protocol_value(event.protocol_type))
+                .bind(transport_value(event.transport_type))
+                .bind(event.path)
+                .bind(to_epoch_micros(event.start_time))
+                .execute(&self.shared),
         )
         .await
         .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+        if result.rows_affected() == 0 {
+            return Err(RepositoryError::NotFound);
+        }
         Ok(())
     }
 
@@ -727,25 +752,33 @@ impl AccountRepository for PostgresDatabase {
     }
 
     async fn delete(&self, id: AccountId) -> Result<(), RepositoryError> {
-        let result = timed(
-            self.admin_timeout,
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            if !exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_account WHERE id = $1 FOR UPDATE",
+                id.get(),
+            )
+            .await?
+            {
+                return Err(RepositoryError::NotFound);
+            }
+            for reference in [
+                "SELECT 1 FROM ts_api_key WHERE account_id = $1 LIMIT 1",
+                "SELECT 1 FROM ts_request_log WHERE account_id = $1 LIMIT 1",
+            ] {
+                if exists(&mut transaction, reference, id.get()).await? {
+                    return Err(RepositoryError::InUse);
+                }
+            }
             sqlx::query("DELETE FROM ts_account WHERE id = $1")
                 .bind(id.get())
-                .execute(&self.shared),
-        )
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_write_storage_error)?;
+            transaction.commit().await.map_err(map_transaction_error)
+        })
         .await
-        .map_err(|error| {
-            if is_reference_violation(&error) {
-                RepositoryError::InUse
-            } else {
-                map_write_storage_error(error)
-            }
-        })?;
-        if result.rows_affected() == 0 {
-            Err(RepositoryError::NotFound)
-        } else {
-            Ok(())
-        }
     }
 
     async fn count(&self) -> Result<i64, RepositoryError> {
@@ -782,8 +815,7 @@ impl ApiKeyRepository for PostgresDatabase {
         let Some(api_key) = row else {
             return Ok(None);
         };
-        let bindings = self.bindings_for(api_key.id()).await?;
-        Ok(Some(ApiKeyWithBindings::new(api_key, bindings)))
+        self.load(api_key).await.map(Some)
     }
 
     async fn find_by_id(
@@ -809,8 +841,7 @@ impl ApiKeyRepository for PostgresDatabase {
         let Some(api_key) = row else {
             return Ok(None);
         };
-        let bindings = self.bindings_for(api_key.id()).await?;
-        Ok(Some(ApiKeyWithBindings::new(api_key, bindings)))
+        self.load(api_key).await.map(Some)
     }
 
     async fn list(&self, request: ApiKeyListRequest) -> Result<ApiKeyPage, RepositoryError> {
@@ -845,18 +876,24 @@ impl ApiKeyRepository for PostgresDatabase {
         rows.truncate(request.limit());
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
-            let api_key = row.into_api_key()?;
-            let bindings = self.bindings_for(api_key.id()).await?;
-            items.push(ApiKeyWithBindings::new(api_key, bindings));
+            items.push(self.load(row.into_api_key()?).await?);
         }
         Ok(ApiKeyPage::new(items, has_more))
     }
 
     async fn create(&self, api_key: NewApiKey) -> Result<ApiKeyWithBindings, RepositoryError> {
-        let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
-        let created = timed(
-            self.admin_timeout,
-            sqlx::query_as::<_, ApiKeyRow>(
+        let created = within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            if !exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_account WHERE id = $1 FOR KEY SHARE",
+                api_key.account_id.get(),
+            )
+            .await?
+            {
+                return Err(RepositoryError::NotFound);
+            }
+            let created = sqlx::query_as::<_, ApiKeyRow>(
                 "INSERT INTO ts_api_key (
                      account_id, name, key_id, secret_hash, status,
                      default_provider_id, expires_at,
@@ -882,21 +919,31 @@ impl ApiKeyRepository for PostgresDatabase {
             ))
             .bind(admission_count(api_key.admission().max_websockets()))
             .bind(to_epoch_micros(api_key.created_at))
-            .fetch_one(&mut *transaction),
-        )
-        .await
-        .map_err(|error| map_write_error(error, WRITE_OPERATION))?
-        .into_api_key()?;
-        write_bindings(&mut transaction, created.id(), api_key.provider_ids()).await?;
-        transaction.commit().await.map_err(map_transaction_error)?;
-        let bindings = self.bindings_for(created.id()).await?;
-        Ok(ApiKeyWithBindings::new(created, bindings))
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| map_write_error(error, WRITE_OPERATION))?
+            .into_api_key()?;
+            write_bindings(&mut transaction, created.id(), api_key.provider_ids()).await?;
+            write_models(
+                &mut transaction,
+                created.id(),
+                api_key.models(),
+                api_key.provider_ids(),
+            )
+            .await?;
+            transaction.commit().await.map_err(map_transaction_error)?;
+            Ok(created)
+        })
+        .await?;
+        self.load(created).await
     }
 
-    /// Writes only the named fields, then reloads the credential and its set.
+    /// Writes only the named fields, then reloads the credential and its sets.
     ///
-    /// The binding set and the default are written in one transaction, so a
-    /// caller can never observe a default that points outside the allowed set.
+    /// The credential row is locked first, so concurrent edits of one
+    /// credential serialize. The binding set, the default, and the custom
+    /// models are written in one transaction, so a caller can never observe a
+    /// default or a custom model target that points outside the allowed set.
     async fn update(
         &self,
         id: ApiKeyId,
@@ -905,76 +952,120 @@ impl ApiKeyRepository for PostgresDatabase {
         if update.is_empty() {
             return Err(RepositoryError::NoFieldsToUpdate);
         }
-        let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
-        if let Some(provider_ids) = update.provider_ids() {
-            timed(
-                self.admin_timeout,
-                sqlx::query("DELETE FROM ts_api_key_provider WHERE api_key_id = $1")
-                    .bind(id.get())
-                    .execute(&mut *transaction),
+        let updated = within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            if !exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_api_key WHERE id = $1 FOR NO KEY UPDATE",
+                id.get(),
             )
-            .await
-            .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
-            write_bindings(&mut transaction, id, provider_ids).await?;
-        }
-        let mut builder = QueryBuilder::<Postgres>::new("UPDATE ts_api_key SET ");
-        {
-            let mut assignments = builder.separated(", ");
-            if let Some(name) = update.name() {
-                assignments.push("name = ").push_bind_unseparated(name);
+            .await?
+            {
+                return Err(RepositoryError::NotFound);
             }
-            if let Some(status) = update.status() {
-                assignments
-                    .push("status = ")
-                    .push_bind_unseparated(api_key_status_value(status));
+            let provider_ids = match update.provider_ids() {
+                Some(provider_ids) => {
+                    sqlx::query("DELETE FROM ts_api_key_provider WHERE api_key_id = $1")
+                        .bind(id.get())
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(map_write_storage_error)?;
+                    write_bindings(&mut transaction, id, provider_ids).await?;
+                    provider_ids.to_vec()
+                }
+                None => bound_providers(&mut transaction, id).await?,
+            };
+            match update.models() {
+                Some(models) => {
+                    delete_models(&mut transaction, id).await?;
+                    write_models(&mut transaction, id, models, &provider_ids).await?;
+                }
+                None if update.provider_ids().is_some() => {
+                    let targeted = targeted_providers(&mut transaction, id).await?;
+                    if targeted.iter().any(|target| !provider_ids.contains(target)) {
+                        return Err(RepositoryError::ModelTargetUnbound);
+                    }
+                }
+                None => {}
             }
-            if let Some(Some(expires_at)) = update.expires_at() {
-                assignments
-                    .push("expires_at = ")
-                    .push_bind_unseparated(to_epoch_micros(expires_at));
+            let mut builder = QueryBuilder::<Postgres>::new("UPDATE ts_api_key SET ");
+            let mut assigned = false;
+            {
+                let mut assignments = builder.separated(", ");
+                if let Some(name) = update.name() {
+                    assignments.push("name = ").push_bind_unseparated(name);
+                    assigned = true;
+                }
+                if let Some(status) = update.status() {
+                    assignments
+                        .push("status = ")
+                        .push_bind_unseparated(api_key_status_value(status));
+                    assigned = true;
+                }
+                if let Some(Some(expires_at)) = update.expires_at() {
+                    assignments
+                        .push("expires_at = ")
+                        .push_bind_unseparated(to_epoch_micros(expires_at));
+                    assigned = true;
+                }
+                if let Some(Some(provider_id)) = update.default_provider_id() {
+                    assignments
+                        .push("default_provider_id = ")
+                        .push_bind_unseparated(provider_id.get());
+                    assigned = true;
+                }
+                if update.expires_at() == Some(None) {
+                    assignments.push("expires_at = NULL");
+                    assigned = true;
+                }
+                if update.default_provider_id() == Some(None) {
+                    assignments.push("default_provider_id = NULL");
+                    assigned = true;
+                }
+                if let Some(admission) = update.admission() {
+                    assignments
+                        .push("max_concurrent_requests = ")
+                        .push_bind_unseparated(admission_count(
+                            admission.max_concurrent_requests(),
+                        ));
+                    assignments
+                        .push("max_requests_per_second = ")
+                        .push_bind_unseparated(admission_count(
+                            admission.max_requests_per_second(),
+                        ));
+                    assignments
+                        .push("max_websockets = ")
+                        .push_bind_unseparated(admission_count(admission.max_websockets()));
+                    assigned = true;
+                }
             }
-            if let Some(Some(provider_id)) = update.default_provider_id() {
-                assignments
-                    .push("default_provider_id = ")
-                    .push_bind_unseparated(provider_id.get());
+            let columns = "id, account_id, name, key_id, secret_hash, status,
+                           default_provider_id, expires_at,
+                           max_concurrent_requests, max_requests_per_second, max_websockets,
+                           created_at";
+            if assigned {
+                builder
+                    .push(" WHERE id = ")
+                    .push_bind(id.get())
+                    .push(format!(" RETURNING {columns}"));
+            } else {
+                // Only bindings or models changed, so the row is read back as it is.
+                builder =
+                    QueryBuilder::<Postgres>::new(format!("SELECT {columns} FROM ts_api_key"));
+                builder.push(" WHERE id = ").push_bind(id.get());
             }
-            if update.expires_at() == Some(None) {
-                assignments.push("expires_at = NULL");
-            }
-            if update.default_provider_id() == Some(None) {
-                assignments.push("default_provider_id = NULL");
-            }
-            if let Some(admission) = update.admission() {
-                assignments
-                    .push("max_concurrent_requests = ")
-                    .push_bind_unseparated(admission_count(admission.max_concurrent_requests()));
-                assignments
-                    .push("max_requests_per_second = ")
-                    .push_bind_unseparated(admission_count(admission.max_requests_per_second()));
-                assignments
-                    .push("max_websockets = ")
-                    .push_bind_unseparated(admission_count(admission.max_websockets()));
-            }
-        }
-        builder.push(" WHERE id = ").push_bind(id.get()).push(
-            " RETURNING id, account_id, name, key_id, secret_hash, status,
-                          default_provider_id, expires_at,
-                          max_concurrent_requests, max_requests_per_second, max_websockets,
-                          created_at",
-        );
-        let updated = timed(
-            self.admin_timeout,
-            builder
+            let updated = builder
                 .build_query_as::<ApiKeyRow>()
-                .fetch_optional(&mut *transaction),
-        )
-        .await
-        .map_err(|error| map_write_error(error, WRITE_OPERATION))?
-        .ok_or(RepositoryError::NotFound)?
-        .into_api_key()?;
-        transaction.commit().await.map_err(map_transaction_error)?;
-        let bindings = self.bindings_for(id).await?;
-        Ok(ApiKeyWithBindings::new(updated, bindings))
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| map_write_error(error, WRITE_OPERATION))?
+                .ok_or(RepositoryError::NotFound)?
+                .into_api_key()?;
+            transaction.commit().await.map_err(map_transaction_error)?;
+            Ok(updated)
+        })
+        .await?;
+        self.load(updated).await
     }
 
     async fn rotate(
@@ -1003,324 +1094,329 @@ impl ApiKeyRepository for PostgresDatabase {
         .map_err(|error| map_write_error(error, WRITE_OPERATION))?
         .ok_or(RepositoryError::NotFound)?
         .into_api_key()?;
-        let bindings = self.bindings_for(id).await?;
-        Ok(ApiKeyWithBindings::new(updated, bindings))
+        self.load(updated).await
     }
 
+    /// Deletes a credential no request log references, with its bindings and
+    /// custom models.
     async fn delete(&self, id: ApiKeyId) -> Result<(), RepositoryError> {
-        let result = timed(
-            self.admin_timeout,
-            sqlx::query("DELETE FROM ts_api_key WHERE id = $1")
-                .bind(id.get())
-                .execute(&self.shared),
-        )
-        .await
-        .map_err(|error| {
-            if is_reference_violation(&error) {
-                RepositoryError::InUse
-            } else {
-                map_write_storage_error(error)
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            if !exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_api_key WHERE id = $1 FOR UPDATE",
+                id.get(),
+            )
+            .await?
+            {
+                return Err(RepositoryError::NotFound);
             }
-        })?;
-        if result.rows_affected() == 0 {
-            Err(RepositoryError::NotFound)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl ModelAliasRepository for PostgresDatabase {
-    async fn find_model_alias_by_id(
-        &self,
-        id: ModelAliasId,
-    ) -> Result<Option<ModelAliasWithTargets>, RepositoryError> {
-        let alias = timed(
-            self.admin_timeout,
-            sqlx::query_as::<_, ModelAliasRow>(
-                "SELECT id, account_id, name, created_at FROM ts_model_alias WHERE id = $1",
+            if exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_request_log WHERE api_key_id = $1 LIMIT 1",
+                id.get(),
             )
-            .bind(id.get())
-            .fetch_optional(&self.shared),
-        )
-        .await
-        .map_err(map_read_error)?
-        .map(ModelAliasRow::into_alias)
-        .transpose()?;
-        let Some(alias) = alias else {
-            return Ok(None);
-        };
-        let targets = self.model_alias_targets(alias.id()).await?;
-        Ok(Some(ModelAliasWithTargets::new(alias, targets)))
-    }
-
-    async fn list_model_aliases(
-        &self,
-        request: ModelAliasListRequest,
-    ) -> Result<ModelAliasPage, RepositoryError> {
-        let after_id = request.after_id().map_or(0, |cursor| cursor.get());
-        let fetch_limit =
-            i64::try_from(request.limit() + 1).expect("bounded model alias page size fits in i64");
-        let mut builder = QueryBuilder::<Postgres>::new(
-            "SELECT id, account_id, name, created_at FROM ts_model_alias WHERE id > ",
-        );
-        builder.push_bind(after_id);
-        if let Some(account_id) = request.account_id() {
-            builder
-                .push(" AND account_id = ")
-                .push_bind(account_id.get());
-        }
-        builder
-            .push(" ORDER BY id ASC LIMIT ")
-            .push_bind(fetch_limit);
-        let mut rows = timed(
-            self.admin_timeout,
-            builder
-                .build_query_as::<ModelAliasRow>()
-                .fetch_all(&self.shared),
-        )
-        .await
-        .map_err(map_read_error)?;
-        let has_more = rows.len() > request.limit();
-        rows.truncate(request.limit());
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let alias = row.into_alias()?;
-            let targets = self.model_alias_targets(alias.id()).await?;
-            items.push(ModelAliasWithTargets::new(alias, targets));
-        }
-        Ok(ModelAliasPage::new(items, has_more))
-    }
-
-    async fn create_model_alias(
-        &self,
-        alias: NewModelAlias,
-    ) -> Result<ModelAliasWithTargets, RepositoryError> {
-        let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
-        // Lock the account row so two creates for the same account cannot both
-        // observe a count under the cap. The second waits, then sees the first.
-        timed(
-            self.admin_timeout,
-            sqlx::query("SELECT id FROM ts_account WHERE id = $1 FOR UPDATE")
-                .bind(alias.account_id().get())
-                .execute(&mut *transaction),
-        )
-        .await
-        .map_err(map_write_storage_error)?;
-        let count: i64 = timed(
-            self.admin_timeout,
-            sqlx::query_scalar("SELECT COUNT(*) FROM ts_model_alias WHERE account_id = $1")
-                .bind(alias.account_id().get())
-                .fetch_one(&mut *transaction),
-        )
-        .await
-        .map_err(map_read_error)?;
-        if count >= i64::try_from(MAX_MODEL_ALIASES_PER_ACCOUNT).expect("alias cap fits in i64") {
-            return Err(RepositoryError::Limit);
-        }
-        let created = timed(
-            self.admin_timeout,
-            sqlx::query_as::<_, ModelAliasRow>(
-                "INSERT INTO ts_model_alias (account_id, name, created_at)
-                 VALUES ($1, $2, $3)
-                 RETURNING id, account_id, name, created_at",
-            )
-            .bind(alias.account_id().get())
-            .bind(alias.name())
-            .bind(to_epoch_micros(alias.created_at()))
-            .fetch_one(&mut *transaction),
-        )
-        .await
-        .map_err(|error| map_write_error(error, WRITE_OPERATION))?
-        .into_alias()?;
-        let targets = write_model_alias_targets(
-            &mut transaction,
-            created.id(),
-            alias.targets(),
-            self.admin_timeout,
-        )
-        .await?;
-        transaction.commit().await.map_err(map_transaction_error)?;
-        Ok(ModelAliasWithTargets::new(created, targets))
-    }
-
-    async fn update_model_alias(
-        &self,
-        id: ModelAliasId,
-        update: ModelAliasUpdate,
-    ) -> Result<ModelAliasWithTargets, RepositoryError> {
-        if update.is_empty() {
-            return Err(RepositoryError::NoFieldsToUpdate);
-        }
-        let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
-        let updated = match update.name() {
-            Some(name) => timed(
-                self.admin_timeout,
-                sqlx::query_as::<_, ModelAliasRow>(
-                    "UPDATE ts_model_alias SET name = $1 WHERE id = $2
-                     RETURNING id, account_id, name, created_at",
-                )
-                .bind(name)
-                .bind(id.get())
-                .fetch_optional(&mut *transaction),
-            )
-            .await
-            .map_err(|error| map_write_error(error, WRITE_OPERATION))?,
-            None => timed(
-                self.admin_timeout,
-                sqlx::query_as::<_, ModelAliasRow>(
-                    "SELECT id, account_id, name, created_at FROM ts_model_alias WHERE id = $1",
-                )
-                .bind(id.get())
-                .fetch_optional(&mut *transaction),
-            )
-            .await
-            .map_err(map_read_error)?,
-        }
-        .ok_or(RepositoryError::NotFound)?
-        .into_alias()?;
-        let targets = if let Some(targets) = update.targets() {
-            timed(
-                self.admin_timeout,
-                sqlx::query("DELETE FROM ts_model_alias_target WHERE model_alias_id = $1")
+            .await?
+            {
+                return Err(RepositoryError::InUse);
+            }
+            delete_models(&mut transaction, id).await?;
+            for statement in [
+                "DELETE FROM ts_api_key_provider WHERE api_key_id = $1",
+                "DELETE FROM ts_api_key WHERE id = $1",
+            ] {
+                sqlx::query(statement)
                     .bind(id.get())
-                    .execute(&mut *transaction),
-            )
-            .await
-            .map_err(map_write_storage_error)?;
-            write_model_alias_targets(&mut transaction, id, targets, self.admin_timeout).await?
-        } else {
-            let rows = timed(
-                self.admin_timeout,
-                sqlx::query_as::<_, ModelAliasTargetRow>(
-                    "SELECT provider_id, upstream_model, position
-                     FROM ts_model_alias_target WHERE model_alias_id = $1 ORDER BY position ASC",
-                )
-                .bind(id.get())
-                .fetch_all(&mut *transaction),
-            )
-            .await
-            .map_err(map_read_error)?;
-            rows.into_iter()
-                .map(ModelAliasTargetRow::into_target)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        transaction.commit().await.map_err(map_transaction_error)?;
-        Ok(ModelAliasWithTargets::new(updated, targets))
-    }
-
-    async fn delete_model_alias(&self, id: ModelAliasId) -> Result<(), RepositoryError> {
-        let result = timed(
-            self.admin_timeout,
-            sqlx::query("DELETE FROM ts_model_alias WHERE id = $1")
-                .bind(id.get())
-                .execute(&self.shared),
-        )
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(map_write_storage_error)?;
+            }
+            transaction.commit().await.map_err(map_transaction_error)
+        })
         .await
-        .map_err(map_write_storage_error)?;
-        if result.rows_affected() == 0 {
-            Err(RepositoryError::NotFound)
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn model_alias_table(
-        &self,
-        account_id: AccountId,
-        provider_id: ProviderId,
-    ) -> Result<crate::domain::ModelAliasTable, RepositoryError> {
-        let limit =
-            i64::try_from(MAX_MODEL_ALIASES_PER_ACCOUNT + 1).expect("alias cap fits in i64");
-        let rows = timed(
-            self.auth_timeout,
-            sqlx::query_as::<_, AliasResolutionRow>(
-                "SELECT a.name AS name,
-                        (
-                            SELECT t.upstream_model
-                            FROM ts_model_alias_target t
-                            WHERE t.model_alias_id = a.id AND t.provider_id = $1
-                        ) AS upstream_model
-                 FROM ts_model_alias a
-                 WHERE a.account_id = $2
-                 ORDER BY a.id ASC
-                 LIMIT $3",
-            )
-            .bind(provider_id.get())
-            .bind(account_id.get())
-            .bind(limit)
-            .fetch_all(&self.auth),
-        )
-        .await
-        .map_err(map_read_error)?;
-        model_alias_table_from_rows(rows)
     }
 }
 
-impl PostgresDatabase {
-    async fn model_alias_targets(
+impl ProviderModelRepository for PostgresDatabase {
+    async fn list_provider_models(
         &self,
-        id: ModelAliasId,
-    ) -> Result<Vec<ModelAliasTarget>, RepositoryError> {
+        provider_id: ProviderId,
+    ) -> Result<Vec<ProviderModel>, RepositoryError> {
         let rows = timed(
             self.admin_timeout,
-            sqlx::query_as::<_, ModelAliasTargetRow>(
-                "SELECT provider_id, upstream_model, position
-                 FROM ts_model_alias_target WHERE model_alias_id = $1 ORDER BY position ASC",
-            )
-            .bind(id.get())
+            sqlx::query_as::<_, ProviderModelRow>(&format!(
+                "SELECT {PROVIDER_MODEL_COLUMNS} FROM ts_provider_model WHERE provider_id = $1
+                 ORDER BY order_seq ASC LIMIT $2"
+            ))
+            .bind(provider_id.get())
+            .bind(i64::try_from(MAX_PROVIDER_MODELS + 1).expect("bounded provider models"))
             .fetch_all(&self.shared),
         )
         .await
         .map_err(map_read_error)?;
-        rows.into_iter()
-            .map(ModelAliasTargetRow::into_target)
-            .collect()
+        if rows.len() > MAX_PROVIDER_MODELS {
+            return Err(RepositoryError::InvalidStoredData);
+        }
+        rows.into_iter().map(ProviderModelRow::into_model).collect()
     }
-}
 
-async fn write_model_alias_targets(
-    transaction: &mut sqlx::Transaction<'_, Postgres>,
-    id: ModelAliasId,
-    targets: &[(ProviderId, String)],
-    deadline: Duration,
-) -> Result<Vec<ModelAliasTarget>, RepositoryError> {
-    let mut stored = Vec::with_capacity(targets.len());
-    for (position, (provider_id, upstream_model)) in targets.iter().enumerate() {
-        let position = i64::try_from(position).expect("bounded target count fits in i64");
+    async fn find_provider_models(
+        &self,
+        ids: &[ProviderModelId],
+    ) -> Result<Vec<ProviderModel>, RepositoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
         timed(
-            deadline,
-            sqlx::query(
-                "INSERT INTO ts_model_alias_target
-                 (model_alias_id, provider_id, upstream_model, position) VALUES ($1, $2, $3, $4)",
-            )
-            .bind(id.get())
-            .bind(provider_id.get())
-            .bind(upstream_model)
-            .bind(position)
-            .execute(&mut **transaction),
+            self.admin_timeout,
+            sqlx::query_as::<_, ProviderModelRow>(&format!(
+                "SELECT {PROVIDER_MODEL_COLUMNS} FROM ts_provider_model WHERE id = ANY($1)"
+            ))
+            .bind(ids)
+            .fetch_all(&self.shared),
         )
         .await
-        .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
-        stored.push(ModelAliasTarget::new(
-            *provider_id,
-            upstream_model.clone(),
-            position,
-        ));
+        .map_err(map_read_error)?
+        .into_iter()
+        .map(ProviderModelRow::into_model)
+        .collect()
     }
-    Ok(stored)
+
+    /// Appends a model to a provider.
+    ///
+    /// The provider row is locked against concurrent model creates, so the
+    /// count and the next order position are read and written as one step.
+    async fn create_provider_model(
+        &self,
+        model: NewProviderModel,
+    ) -> Result<ProviderModel, RepositoryError> {
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            if !exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_provider WHERE id = $1 FOR NO KEY UPDATE",
+                model.provider_id().get(),
+            )
+            .await?
+            {
+                return Err(RepositoryError::NotFound);
+            }
+            let (count, last): (i64, Option<i64>) = sqlx::query_as(
+                "SELECT COUNT(*), MAX(order_seq) FROM ts_provider_model WHERE provider_id = $1",
+            )
+            .bind(model.provider_id().get())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(map_read_error)?;
+            if count >= i64::try_from(MAX_PROVIDER_MODELS).expect("bounded provider models") {
+                return Err(RepositoryError::Limit);
+            }
+            let created_at = to_epoch_micros(model.created_at());
+            let created = sqlx::query_as::<_, ProviderModelRow>(&format!(
+                "INSERT INTO ts_provider_model (
+                     provider_id, upstream_model, cost_ratio_ppm, is_baseline, order_seq,
+                     created_at, updated_at
+                 ) VALUES ($1, $2, $3, FALSE, $4, $5, $6)
+                 RETURNING {PROVIDER_MODEL_COLUMNS}"
+            ))
+            .bind(model.provider_id().get())
+            .bind(model.upstream_model())
+            .bind(model.cost_ratio().ppm())
+            .bind(last.map_or(0, |last| last + 1))
+            .bind(created_at)
+            .bind(created_at)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| map_write_error(error, WRITE_OPERATION))?
+            .into_model()?;
+            transaction.commit().await.map_err(map_transaction_error)?;
+            Ok(created)
+        })
+        .await
+    }
+
+    async fn update_provider_model(
+        &self,
+        id: ProviderModelId,
+        update: ProviderModelUpdate,
+    ) -> Result<ProviderModel, RepositoryError> {
+        if update.is_empty() {
+            return Err(RepositoryError::NoFieldsToUpdate);
+        }
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            let current = provider_model(&mut transaction, id, " FOR NO KEY UPDATE")
+                .await?
+                .ok_or(RepositoryError::NotFound)?;
+            if current.is_baseline()
+                && update
+                    .cost_ratio()
+                    .is_some_and(|ratio| ratio != CostRatio::BASELINE)
+            {
+                return Err(RepositoryError::Baseline);
+            }
+            let mut builder = QueryBuilder::<Postgres>::new("UPDATE ts_provider_model SET ");
+            {
+                let mut assignments = builder.separated(", ");
+                if let Some(upstream_model) = update.upstream_model() {
+                    assignments
+                        .push("upstream_model = ")
+                        .push_bind_unseparated(upstream_model);
+                }
+                if let Some(cost_ratio) = update.cost_ratio() {
+                    assignments
+                        .push("cost_ratio_ppm = ")
+                        .push_bind_unseparated(cost_ratio.ppm());
+                }
+                assignments
+                    .push("updated_at = ")
+                    .push_bind_unseparated(to_epoch_micros(update.updated_at()));
+            }
+            builder
+                .push(" WHERE id = ")
+                .push_bind(id.get())
+                .push(format!(" RETURNING {PROVIDER_MODEL_COLUMNS}"));
+            let updated = builder
+                .build_query_as::<ProviderModelRow>()
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| map_write_error(error, WRITE_OPERATION))?
+                .into_model()?;
+            transaction.commit().await.map_err(map_transaction_error)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    async fn delete_provider_model(&self, id: ProviderModelId) -> Result<(), RepositoryError> {
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            let current = provider_model(&mut transaction, id, " FOR UPDATE")
+                .await?
+                .ok_or(RepositoryError::NotFound)?;
+            if current.is_baseline() {
+                return Err(RepositoryError::Baseline);
+            }
+            if exists(
+                &mut transaction,
+                "SELECT 1 FROM ts_api_key_model_target WHERE provider_model_id = $1 LIMIT 1",
+                id.get(),
+            )
+            .await?
+            {
+                return Err(RepositoryError::InUse);
+            }
+            sqlx::query("DELETE FROM ts_provider_model WHERE id = $1")
+                .bind(id.get())
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_write_storage_error)?;
+            transaction.commit().await.map_err(map_transaction_error)
+        })
+        .await
+    }
+
+    async fn baseline_model(&self) -> Result<Option<ProviderModel>, RepositoryError> {
+        timed(
+            self.admin_timeout,
+            sqlx::query_as::<_, ProviderModelRow>(&format!(
+                "SELECT {PROVIDER_MODEL_COLUMNS} FROM ts_provider_model WHERE is_baseline = TRUE"
+            ))
+            .fetch_optional(&self.shared),
+        )
+        .await
+        .map_err(map_read_error)?
+        .map(ProviderModelRow::into_model)
+        .transpose()
+    }
+
+    /// Re-expresses every ratio against the new baseline in one transaction.
+    ///
+    /// The table is locked against every other write for the duration, so no
+    /// ratio can be added or changed against the old baseline mid-rescale. Each
+    /// ratio becomes `round(ratio / new_baseline_ratio)` in fixed point, and a
+    /// result outside the accepted range refuses the whole change.
+    async fn set_baseline_model(
+        &self,
+        id: ProviderModelId,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ProviderModel, RepositoryError> {
+        within(self.admin_timeout, async {
+            let mut transaction = self.shared.begin().await.map_err(map_transaction_error)?;
+            sqlx::query("LOCK TABLE ts_provider_model IN EXCLUSIVE MODE")
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_write_storage_error)?;
+            let target = provider_model(&mut transaction, id, "")
+                .await?
+                .ok_or(RepositoryError::NotFound)?;
+            if target.is_baseline() {
+                return Ok(target);
+            }
+            let divisor = target.cost_ratio().ppm();
+            let out_of_range: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM ts_provider_model
+                 WHERE (cost_ratio_ppm * $1 * 2 + $2) / (2 * $2) NOT BETWEEN 1 AND $3",
+            )
+            .bind(COST_RATIO_SCALE)
+            .bind(divisor)
+            .bind(MAX_COST_RATIO_PPM)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(map_read_error)?;
+            if out_of_range > 0 {
+                return Err(RepositoryError::RatioOutOfRange);
+            }
+            sqlx::query(
+                "UPDATE ts_provider_model SET is_baseline = FALSE WHERE is_baseline = TRUE",
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_write_storage_error)?;
+            sqlx::query(
+                "UPDATE ts_provider_model
+                 SET cost_ratio_ppm = (cost_ratio_ppm * $1 * 2 + $2) / (2 * $2), updated_at = $3",
+            )
+            .bind(COST_RATIO_SCALE)
+            .bind(divisor)
+            .bind(to_epoch_micros(updated_at))
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_write_storage_error)?;
+            let baseline = sqlx::query_as::<_, ProviderModelRow>(&format!(
+                "UPDATE ts_provider_model SET is_baseline = TRUE WHERE id = $1
+                 RETURNING {PROVIDER_MODEL_COLUMNS}"
+            ))
+            .bind(id.get())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| map_write_error(error, WRITE_OPERATION))?
+            .into_model()?;
+            transaction.commit().await.map_err(map_transaction_error)?;
+            Ok(baseline)
+        })
+        .await
+    }
 }
 
 impl PostgresDatabase {
+    /// Attaches a credential's allowed providers and custom models.
+    async fn load(&self, api_key: ApiKey) -> Result<ApiKeyWithBindings, RepositoryError> {
+        let bindings = self.bindings_for(api_key.id()).await?;
+        let models = self.models_for(api_key.id()).await?;
+        Ok(ApiKeyWithBindings::new(api_key, bindings).with_models(models))
+    }
+
     /// Reads one credential's allowed providers in preference order.
     async fn bindings_for(&self, id: ApiKeyId) -> Result<Vec<ApiKeyBinding>, RepositoryError> {
         let rows = timed(
             self.admin_timeout,
             sqlx::query_as::<_, ApiKeyBindingRow>(
-                "SELECT api_key_id, provider_id, position
+                "SELECT api_key_id, provider_id, order_seq
                  FROM ts_api_key_provider
                  WHERE api_key_id = $1
-                 ORDER BY position ASC",
+                 ORDER BY order_seq ASC",
             )
             .bind(id.get())
             .fetch_all(&self.shared),
@@ -1331,32 +1427,204 @@ impl PostgresDatabase {
             .map(ApiKeyBindingRow::into_binding)
             .collect()
     }
+
+    /// Reads one credential's custom models and their targets in stored order.
+    async fn models_for(&self, id: ApiKeyId) -> Result<Vec<ApiKeyModel>, RepositoryError> {
+        let rows = timed(
+            self.admin_timeout,
+            sqlx::query_as::<_, ApiKeyModelRow>(
+                "SELECT m.id AS model_id, m.name AS name, m.is_default AS is_default,
+                        t.provider_id AS provider_id, t.provider_model_id AS provider_model_id,
+                        pm.upstream_model AS upstream_model
+                 FROM ts_api_key_model m
+                 LEFT JOIN ts_api_key_model_target t ON t.api_key_model_id = m.id
+                 LEFT JOIN ts_provider_model pm ON pm.id = t.provider_model_id
+                 WHERE m.api_key_id = $1
+                 ORDER BY m.order_seq ASC, t.order_seq ASC",
+            )
+            .bind(id.get())
+            .fetch_all(&self.shared),
+        )
+        .await
+        .map_err(map_read_error)?;
+        api_key_models_from_rows(rows)
+    }
+}
+
+/// Whether the statement, bound to `id`, finds a row.
+async fn exists(
+    connection: &mut PgConnection,
+    statement: &str,
+    id: i64,
+) -> Result<bool, RepositoryError> {
+    sqlx::query(statement)
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map(|row| row.is_some())
+        .map_err(map_read_error)
+}
+
+async fn provider_model(
+    connection: &mut PgConnection,
+    id: ProviderModelId,
+    lock: &str,
+) -> Result<Option<ProviderModel>, RepositoryError> {
+    sqlx::query_as::<_, ProviderModelRow>(&format!(
+        "SELECT {PROVIDER_MODEL_COLUMNS} FROM ts_provider_model WHERE id = $1{lock}"
+    ))
+    .bind(id.get())
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(map_read_error)?
+    .map(ProviderModelRow::into_model)
+    .transpose()
+}
+
+async fn bound_providers(
+    connection: &mut PgConnection,
+    id: ApiKeyId,
+) -> Result<Vec<ProviderId>, RepositoryError> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT provider_id FROM ts_api_key_provider WHERE api_key_id = $1 ORDER BY order_seq ASC",
+    )
+    .bind(id.get())
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_read_error)?;
+    rows.into_iter()
+        .map(|id| ProviderId::try_from(id).map_err(|_| RepositoryError::InvalidStoredData))
+        .collect()
+}
+
+async fn targeted_providers(
+    connection: &mut PgConnection,
+    id: ApiKeyId,
+) -> Result<Vec<ProviderId>, RepositoryError> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT t.provider_id
+         FROM ts_api_key_model_target t
+         JOIN ts_api_key_model m ON m.id = t.api_key_model_id
+         WHERE m.api_key_id = $1",
+    )
+    .bind(id.get())
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_read_error)?;
+    rows.into_iter()
+        .map(|id| ProviderId::try_from(id).map_err(|_| RepositoryError::InvalidStoredData))
+        .collect()
 }
 
 /// Writes a credential's allowed providers in preference order.
 ///
-/// The statements run inside the caller's transaction, so a failure part way
-/// through rolls the whole credential back rather than leaving a partial set.
+/// Each provider is key-share locked before its binding is written, so it
+/// cannot be deleted before the binding commits. The statements run inside the
+/// caller's transaction, so a failure part way through rolls everything back.
 async fn write_bindings(
-    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    connection: &mut PgConnection,
     api_key_id: ApiKeyId,
     provider_ids: &[ProviderId],
 ) -> Result<(), RepositoryError> {
-    for (position, provider_id) in provider_ids.iter().enumerate() {
-        let position = i64::try_from(position).map_err(|_| RepositoryError::InvalidStoredData)?;
-        timed(
-            BINDING_WRITE_DEADLINE,
-            sqlx::query(
-                "INSERT INTO ts_api_key_provider (api_key_id, provider_id, position)
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(api_key_id.get())
-            .bind(provider_id.get())
-            .bind(position)
-            .execute(&mut **transaction),
+    for (order_seq, provider_id) in provider_ids.iter().enumerate() {
+        let order_seq = i64::try_from(order_seq).map_err(|_| RepositoryError::InvalidStoredData)?;
+        if !exists(
+            connection,
+            "SELECT 1 FROM ts_provider WHERE id = $1 FOR KEY SHARE",
+            provider_id.get(),
         )
+        .await?
+        {
+            return Err(RepositoryError::NotFound);
+        }
+        sqlx::query(
+            "INSERT INTO ts_api_key_provider (api_key_id, provider_id, order_seq)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(api_key_id.get())
+        .bind(provider_id.get())
+        .bind(order_seq)
+        .execute(&mut *connection)
         .await
         .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+    }
+    Ok(())
+}
+
+/// Writes a credential's custom models after checking every reference.
+///
+/// Each target's provider model is key-share locked, so it cannot be deleted
+/// before the target commits.
+async fn write_models(
+    connection: &mut PgConnection,
+    api_key_id: ApiKeyId,
+    models: &[NewApiKeyModel],
+    provider_ids: &[ProviderId],
+) -> Result<(), RepositoryError> {
+    if models.len() > MAX_API_KEY_MODELS {
+        return Err(RepositoryError::Limit);
+    }
+    if !targets_within(models, provider_ids) {
+        return Err(RepositoryError::ModelTargetUnbound);
+    }
+    let created_at = to_epoch_micros(chrono::Utc::now());
+    for (order_seq, model) in models.iter().enumerate() {
+        let model_id: i64 = sqlx::query_scalar(
+            "INSERT INTO ts_api_key_model (api_key_id, name, is_default, order_seq, created_at)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id",
+        )
+        .bind(api_key_id.get())
+        .bind(model.name())
+        .bind(model.is_default())
+        .bind(i64::try_from(order_seq).map_err(|_| RepositoryError::InvalidStoredData)?)
+        .bind(created_at)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+        for (order_seq, (provider_id, provider_model_id)) in model.targets().iter().enumerate() {
+            let found = sqlx::query(
+                "SELECT 1 FROM ts_provider_model WHERE id = $1 AND provider_id = $2 FOR KEY SHARE",
+            )
+            .bind(provider_model_id.get())
+            .bind(provider_id.get())
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(map_read_error)?;
+            if found.is_none() {
+                return Err(RepositoryError::NotFound);
+            }
+            sqlx::query(
+                "INSERT INTO ts_api_key_model_target
+                 (api_key_model_id, provider_id, provider_model_id, order_seq)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(model_id)
+            .bind(provider_id.get())
+            .bind(provider_model_id.get())
+            .bind(i64::try_from(order_seq).map_err(|_| RepositoryError::InvalidStoredData)?)
+            .execute(&mut *connection)
+            .await
+            .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_models(
+    connection: &mut PgConnection,
+    api_key_id: ApiKeyId,
+) -> Result<(), RepositoryError> {
+    for statement in [
+        "DELETE FROM ts_api_key_model_target
+         WHERE api_key_model_id IN (SELECT id FROM ts_api_key_model WHERE api_key_id = $1)",
+        "DELETE FROM ts_api_key_model WHERE api_key_id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(api_key_id.get())
+            .execute(&mut *connection)
+            .await
+            .map_err(map_write_storage_error)?;
     }
     Ok(())
 }
@@ -1382,8 +1650,7 @@ async fn adopt_legacy_keys(
         let created = sqlx::query(
             "INSERT INTO ts_api_key (
                  account_id, name, key_id, secret_hash, status,
-                 default_provider_id, expires_at,
-                 max_concurrent_requests, max_requests_per_second, max_websockets, created_at
+                 default_provider_id, expires_at, created_at
              ) VALUES ($1, $2, $3, $4, 'enabled', $5, NULL, $6)
              RETURNING id",
         )
@@ -1398,7 +1665,7 @@ async fn adopt_legacy_keys(
         .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
         let api_key_id: i64 = created.get("id");
         sqlx::query(
-            "INSERT INTO ts_api_key_provider (api_key_id, provider_id, position)
+            "INSERT INTO ts_api_key_provider (api_key_id, provider_id, order_seq)
              VALUES ($1, $2, 0)",
         )
         .bind(api_key_id)
@@ -1425,8 +1692,6 @@ fn map_write_error(
         .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
     {
         RepositoryError::Conflict
-    } else if is_foreign_key_violation(&error) {
-        RepositoryError::NotFound
     } else {
         crate::diagnostics::repository_operation_failed(
             crate::diagnostics::RepositoryBackend::Postgresql,
@@ -1435,27 +1700,6 @@ fn map_write_error(
         );
         RepositoryError::Storage
     }
-}
-
-fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
-    error.as_database_error().is_some_and(|database_error| {
-        database_error.is_foreign_key_violation()
-            || database_error.code().as_deref() == Some("23503")
-    })
-}
-
-fn is_reference_violation(error: &sqlx::Error) -> bool {
-    is_foreign_key_violation(error)
-        || is_reference_violation_code(
-            error
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .as_deref(),
-        )
-}
-
-fn is_reference_violation_code(code: Option<&str>) -> bool {
-    matches!(code, Some("23001" | "23503"))
 }
 
 fn map_storage_error(
@@ -1525,10 +1769,10 @@ impl PostgresDatabase {
         };
         let key = key.into_api_key()?;
         let bindings = sqlx::query_as::<_, ApiKeyBindingRow>(
-            "SELECT api_key_id, provider_id, position
+            "SELECT api_key_id, provider_id, order_seq
              FROM ts_api_key_provider
              WHERE api_key_id = $1
-             ORDER BY position ASC LIMIT $2",
+             ORDER BY order_seq ASC LIMIT $2",
         )
         .bind(key.id().get())
         .bind(i64::try_from(super::MAX_API_KEY_PROVIDERS + 1).expect("bounded bindings"))
@@ -1569,43 +1813,34 @@ impl PostgresDatabase {
             .transpose()?,
             None => None,
         };
-        let aliases = if let Some(provider) = &provider {
-            let rows = sqlx::query_as::<_, AliasResolutionRow>(
-                "SELECT a.name AS name,
-                    (SELECT t.upstream_model FROM ts_model_alias_target t WHERE t.model_alias_id = a.id AND t.provider_id = $1) AS upstream_model
-             FROM ts_model_alias a
-             WHERE a.account_id = $2 ORDER BY a.id ASC LIMIT $3",
+        let models = if let Some(provider) = &provider {
+            let rows = sqlx::query_as::<_, ModelResolutionRow>(
+                "SELECT m.name AS name, m.is_default AS is_default, pm.upstream_model AS upstream_model
+                 FROM ts_api_key_model m
+                 LEFT JOIN ts_api_key_model_target t
+                        ON t.api_key_model_id = m.id AND t.provider_id = $1
+                 LEFT JOIN ts_provider_model pm
+                        ON pm.id = t.provider_model_id AND pm.provider_id = t.provider_id
+                 WHERE m.api_key_id = $2
+                 ORDER BY m.order_seq ASC LIMIT $3",
             )
             .bind(provider.id().get())
-            .bind(credential.api_key().account_id().get())
-            .bind(i64::try_from(MAX_MODEL_ALIASES_PER_ACCOUNT + 1).expect("bounded aliases"))
+            .bind(credential.api_key().id().get())
+            .bind(i64::try_from(MAX_API_KEY_MODELS + 1).expect("bounded custom models"))
             .fetch_all(&mut *transaction)
             .await
             .map_err(map_read_error)?;
-            model_alias_table_from_rows(rows)?
+            model_table_from_rows(rows)?
         } else {
-            crate::domain::ModelAliasTable::default()
+            crate::domain::ModelTable::default()
         };
         transaction.commit().await.map_err(map_transaction_error)?;
         Ok(Some(super::GatewayConfiguration {
             credential,
             account,
             provider,
-            aliases,
+            models,
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_reference_violation_code;
-
-    #[test]
-    fn postgres_restrict_and_foreign_key_codes_are_reference_violations() {
-        assert!(is_reference_violation_code(Some("23001")));
-        assert!(is_reference_violation_code(Some("23503")));
-        assert!(!is_reference_violation_code(Some("23505")));
-        assert!(!is_reference_violation_code(None));
     }
 }
 

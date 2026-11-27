@@ -12,6 +12,7 @@ export const API_KEYS_PATH = '/admin/api/api-keys'
 export const PROVIDERS_PATH = '/admin/api/providers'
 export const REQUEST_LOGS_PATH = '/admin/api/request-logs'
 export const SETTINGS_PATH = '/admin/api/settings'
+export const COST_BASELINE_PATH = '/admin/api/cost-baseline'
 
 export type ProtocolType = 'openai' | 'anthropic'
 export type ProviderStatus = 'enabled' | 'disabled'
@@ -59,7 +60,47 @@ export interface ApiKey {
   max_concurrent_requests: number | null
   max_requests_per_second: number | null
   max_websockets: number | null
+  /** The only model names this credential accepts. Exactly one is the default. */
+  models: ApiKeyModel[]
   created_at: string
+}
+
+/** One provider's upstream model behind a custom model name. */
+export interface ApiKeyModelTarget {
+  provider_id: number
+  provider_model_id: number
+  upstream_model: string
+}
+
+/** A caller-facing model name and the upstream model it means on each provider. */
+export interface ApiKeyModel {
+  name: string
+  is_default: boolean
+  targets: ApiKeyModelTarget[]
+}
+
+/** A custom model as it is written: at most one allowed model per provider. */
+export interface ApiKeyModelWrite {
+  name: string
+  is_default: boolean
+  provider_model_ids: number[]
+}
+
+/** An upstream model a provider allows, priced against the baseline model. */
+export interface ProviderModel {
+  id: number
+  provider_id: number
+  upstream_model: string
+  /** An exact decimal, carried as text. */
+  cost_ratio: string
+  is_baseline: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ProviderModelWrite {
+  upstream_model: string
+  cost_ratio: string
 }
 
 export interface ApiKeyAdmissionWrite {
@@ -79,6 +120,7 @@ export interface ApiKeyWrite {
   max_concurrent_requests?: number | null
   max_requests_per_second?: number | null
   max_websockets?: number | null
+  models: ApiKeyModelWrite[]
 }
 
 export interface Provider {
@@ -331,6 +373,47 @@ export class AdminApi {
     return this.#request<void>(`${PROVIDERS_PATH}/${id}`, { method: 'DELETE' })
   }
 
+  /** Lists the upstream models a provider allows. */
+  async providerModels(providerId: number): Promise<ProviderModel[]> {
+    const page = await this.#request<{ items: ProviderModel[] }>(`${PROVIDERS_PATH}/${providerId}/models`)
+    return page.items
+  }
+
+  /** Allows one more upstream model on a provider. */
+  createProviderModel(providerId: number, body: ProviderModelWrite): Promise<ProviderModel> {
+    return this.#request<ProviderModel>(`${PROVIDERS_PATH}/${providerId}/models`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  }
+
+  /** Renames an allowed model or changes its cost ratio. */
+  updateProviderModel(providerId: number, id: number, body: Partial<ProviderModelWrite>): Promise<ProviderModel> {
+    return this.#request<ProviderModel>(`${PROVIDERS_PATH}/${providerId}/models/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    })
+  }
+
+  /** Withdraws a model that no custom model targets and that is not the baseline. */
+  deleteProviderModel(providerId: number, id: number): Promise<void> {
+    return this.#request<void>(`${PROVIDERS_PATH}/${providerId}/models/${id}`, { method: 'DELETE' })
+  }
+
+  /** Reads the baseline model every cost ratio is measured against, if one is chosen. */
+  async costBaseline(): Promise<ProviderModel | null> {
+    return (await this.#request<{ baseline: ProviderModel | null }>(COST_BASELINE_PATH)).baseline
+  }
+
+  /** Makes a model the baseline and re-expresses every other ratio against it. */
+  async setCostBaseline(providerModelId: number): Promise<ProviderModel | null> {
+    const view = await this.#request<{ baseline: ProviderModel | null }>(COST_BASELINE_PATH, {
+      method: 'PUT',
+      body: JSON.stringify({ provider_model_id: providerModelId }),
+    })
+    return view.baseline
+  }
+
   /** Creates an account, optionally with a password the caller supplies. */
   createAccount(body: Partial<AccountWrite> & { name: string; password?: string }): Promise<AccountCreateResponse> {
     return this.#request<AccountCreateResponse>(ACCOUNTS_PATH, {
@@ -377,7 +460,7 @@ export class AdminApi {
     body: Partial<
       Pick<
         ApiKeyWrite,
-        'name' | 'status' | 'provider_ids' | 'default_provider_id' | 'expires_at'
+        'name' | 'status' | 'provider_ids' | 'default_provider_id' | 'expires_at' | 'models'
       > & {
         /** Bounds are set together or not at all. */
         admission?: ApiKeyAdmissionWrite

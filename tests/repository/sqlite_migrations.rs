@@ -86,7 +86,7 @@ async fn migrations_are_versioned_and_repeatable() {
     .fetch_one(database.pool())
     .await
     .expect("migration version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 
     let objects: HashSet<String> = sqlx::query(
         "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'",
@@ -104,15 +104,21 @@ async fn migrations_are_versioned_and_repeatable() {
         "ts_provider",
         "ts_request_log",
         "ts_legacy_gateway_key",
-        "ts_model_alias",
-        "ts_model_alias_target",
-        "ts_model_alias_account_id_idx",
-        "ts_model_alias_target_provider_id_idx",
+        "ts_provider_model",
+        "ts_api_key_model",
+        "ts_api_key_model_target",
+        "ts_provider_model_baseline_idx",
+        "ts_api_key_model_default_idx",
+        "ts_api_key_model_target_provider_model_id_idx",
         "ts_request_log_start_time_idx",
         "ts_request_log_provider_id_idx",
         "ts_request_log_account_id_idx",
+        "ts_request_log_api_key_id_idx",
     ] {
         assert!(objects.contains(expected), "missing {expected}");
+    }
+    for removed in ["ts_model_alias", "ts_model_alias_target"] {
+        assert!(!objects.contains(removed), "{removed} is still present");
     }
 }
 
@@ -145,12 +151,16 @@ async fn schema_records_table_and_column_comments() {
             "Staging for credentials that predate accounts. Empty on a fresh database.",
         ),
         (
-            "ts_model_alias",
-            "Account-owned caller-facing model alias configuration.",
+            "ts_provider_model",
+            "Model a provider allows, with its cost ratio against the baseline model.",
         ),
         (
-            "ts_model_alias_target",
-            "Provider-specific model names stored under an alias.",
+            "ts_api_key_model",
+            "Caller-facing custom model name configured on a credential.",
+        ),
+        (
+            "ts_api_key_model_target",
+            "Provider model a custom model resolves to on one provider.",
         ),
     ] {
         let sql: String =
@@ -175,22 +185,48 @@ async fn schema_records_table_and_column_comments() {
     }
 }
 
+/// The tables the schema owns, for checks that apply to every one of them.
+async fn schema_tables(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name LIKE 'ts_%' ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("schema tables")
+}
+
 #[tokio::test]
-async fn every_pool_connection_enforces_foreign_keys() {
+async fn every_table_has_an_identity_and_no_foreign_key() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let database = database(&directory.path().join("connections.db"), 4).await;
+    let database = database(&directory.path().join("identity-keys.db"), 4).await;
     database.migrate().await.expect("migrations");
 
-    let mut connections = Vec::new();
-    for _ in 0..4 {
-        connections.push(database.pool().acquire().await.expect("pool connection"));
-    }
-    for mut connection in connections {
-        let enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
-            .fetch_one(&mut *connection)
+    let tables = schema_tables(database.pool()).await;
+    assert!(tables.len() >= 9, "{tables:?}");
+    for table in tables {
+        let foreign_keys = sqlx::query(&format!("PRAGMA foreign_key_list({table})"))
+            .fetch_all(database.pool())
             .await
-            .expect("foreign key pragma");
-        assert_eq!(enabled, 1);
+            .expect("foreign key list");
+        assert!(foreign_keys.is_empty(), "{table} declares a foreign key");
+
+        let columns = sqlx::query(&format!("PRAGMA table_info({table})"))
+            .fetch_all(database.pool())
+            .await
+            .expect("column info");
+        let primary: Vec<String> = columns
+            .iter()
+            .filter(|column| column.get::<i64, _>("pk") > 0)
+            .map(|column| column.get("name"))
+            .collect();
+        assert_eq!(primary, ["id"], "{table} must be keyed by its own id");
+        assert!(
+            columns
+                .iter()
+                .all(|column| column.get::<String, _>("name") != "position"),
+            "{table} must name its ordering column order_seq"
+        );
     }
 }
 
@@ -241,8 +277,6 @@ async fn schema_rejects_invalid_unique_and_enum_values() {
         // A request identifier is unique, so a start event is recorded once.
         "INSERT INTO ts_request_log (request_id, account_id, api_key_id, provider_id, protocol_type, transport_type, path, start_time) VALUES ('request-1', 1, 1, 1, 'openai', 'http', '/v1/responses', 1)",
         "INSERT INTO ts_request_log (request_id, account_id, api_key_id, provider_id, protocol_type, transport_type, path, start_time) VALUES ('request-2', 1, 1, 1, 'unknown', 'http', '/v1/responses', 1)",
-        // A credential belongs to an account that exists.
-        "INSERT INTO ts_request_log (request_id, account_id, api_key_id, provider_id, protocol_type, transport_type, path, start_time) VALUES ('request-3', 999, 999, 1, 'openai', 'http', '/v1/responses', 1)",
         // Every stored request log names an account and a credential.
         "INSERT INTO ts_request_log (request_id, provider_id, protocol_type, transport_type, path, start_time) VALUES ('request-unowned', 1, 'openai', 'http', '/v1/responses', 1)",
     ] {
@@ -251,7 +285,7 @@ async fn schema_rejects_invalid_unique_and_enum_values() {
 }
 
 #[tokio::test]
-async fn referenced_providers_cannot_be_deleted_and_ids_are_not_reused() {
+async fn deleted_ids_are_not_reused() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let database = database(&directory.path().join("identity.db"), 1).await;
     database.migrate().await.expect("migrations");
@@ -266,13 +300,6 @@ async fn referenced_providers_cannot_be_deleted_and_ids_are_not_reused() {
         referenced_id,
     )
     .await;
-    assert!(
-        sqlx::query("DELETE FROM ts_provider WHERE id = ?")
-            .bind(referenced_id)
-            .execute(database.pool())
-            .await
-            .is_err()
-    );
 
     let deleted_id = insert_provider(database.pool(), "deleted").await;
     sqlx::query("DELETE FROM ts_provider WHERE id = ?")

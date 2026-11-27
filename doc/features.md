@@ -5,7 +5,7 @@
     - Responses WebSocket — Relay bidirectional exchanges through `GET /v1/responses` upgrades.
   - Anthropic-compatible APIs — Connect to providers using the Anthropic protocol.
     - Messages — Forward `POST /v1/messages` over HTTP or SSE.
-- Transparent forwarding — Relay native traffic while preserving application content outside configured model alias replacement.
+- Transparent forwarding — Relay native traffic while preserving application content outside custom model replacement and default insertion.
   - Streaming transport — Support long-lived traffic with bounded memory.
     - HTTP and SSE streaming — Stream request and response bodies with backpressure.
     - Bidirectional WebSocket relay — Forward text and binary messages under configured size and queue limits.
@@ -21,7 +21,11 @@
   - Provider configuration — Manage shared upstream connections as an administrator.
     - Provider lifecycle — Create, list, inspect, edit, enable, disable, and delete unreferenced providers.
     - Endpoint and upstream key — Configure the protocol, base endpoint, and replaceable upstream API key.
-    - Restricted deletion — Preserve providers referenced by credentials, aliases, or request logs.
+    - Restricted deletion — Preserve providers referenced by credentials, request logs, or the cost baseline.
+  - Model allowlists and cost ratios — Control which upstream models each provider serves.
+    - Allowed models — Allow, rename, and withdraw up to 200 upstream models per provider; unlisted models are unreachable.
+    - Cost ratios — Record an exact decimal cost ratio for every allowed model.
+    - Cost baseline — Choose one allowed model as the global baseline; moving it rescales every ratio atomically.
   - Provider selection — Resolve an upstream from the credential's permitted bindings.
     - Explicit selection — Accept a dedicated request header only for a provider bound to the credential.
     - Default selection — Use the credential's default provider or its first ordered binding when no selector is supplied.
@@ -34,29 +38,29 @@
 - Accounts and API credentials — Associate every data-plane credential and request with an account.
   - Account administration — Manage caller identities through administrator APIs and the console.
     - Account lifecycle — Create and inspect accounts; change names, passwords, roles, and enabled status.
-    - Two fixed roles — Separate administrator control from regular users' access to their own credentials, aliases, and logs.
+    - Two fixed roles — Separate administrator control from regular users' access to their own credentials and logs.
     - Account disablement — Reject new traffic from every credential belonging to a disabled account.
     - Bootstrap administrator — Initialize and protect the administrator account against disablement or demotion.
   - Credential lifecycle — Manage account-owned gateway access keys.
     - Credential issuance — Create a key and display its plaintext once.
-    - In-place editing — Change name, status, expiration, provider bindings, default provider, and bounds without replacing the secret.
+    - In-place editing — Change name, status, expiration, provider bindings, default provider, custom models, and bounds without replacing the secret.
     - Credential rotation — Issue a replacement credential once and invalidate the previous credential for new requests.
     - Disablement and expiry — Reject new authentication for disabled or expired credentials.
     - Restricted deletion — Delete credentials only when no request log references them.
     - Provider bindings — Maintain an ordered allowed-provider set and an optional default per credential.
-    - Credential debug — Open a dialog on each credential, mark a bound provider as normal, network error, or unreachable, and send messages. An admitted message is forwarded once to the provider the credential selects, without naming a model, and the model's text is shown beside the operator's text. Routing and failures appear as debug notes.
+    - Credential debug — Open a dialog on each credential, mark a bound provider as normal, network error, or unreachable, and send messages. An admitted message is forwarded once to the provider the credential selects, naming the upstream model of the default custom model, and the model's text is shown beside the operator's text. Routing and failures appear as debug notes.
     - Simulated conditions — Keep those marks in the dialog only. They are not saved and do not change stored health.
     - No reroute — An unreachable or failing provider refuses new work or fails that one attempt. Another bound provider is not chosen. Earlier messages keep the decision they recorded.
-- Model aliases — Use account-owned names for provider-specific upstream models.
-  - Alias configuration — Manage aliases through owner-checked control-plane APIs.
-    - Alias lifecycle — Create, list, inspect, update, and delete aliases for the authorized account.
-    - Provider-specific targets — Map one alias to an upstream model name for each configured target provider.
-    - Account isolation and bounds — Keep names unique within an account and limit each account to 100 aliases.
-  - Request model replacement — Resolve aliases after the request has selected its provider.
-    - HTTP model replacement — Replace one matching top-level `model` string within a bounded body prefix and preparation deadline.
-    - WebSocket model replacement — Replace matching top-level model names in client text messages while preserving binary and upstream messages.
-    - Native model passthrough — Preserve names that are not account aliases and leave omitted models unchanged.
-    - Unavailable-target rejection — Refuse an alias without a target for the selected provider rather than selecting another upstream.
+- Custom models — Give each credential the only model names it may use.
+  - Custom model configuration — Manage custom models as part of the credential.
+    - Provider-specific targets — Map each custom name to at most one allowed model per bound provider.
+    - Default model — Mark exactly one custom model as the default; every credential needs at least one and at most 100.
+  - Request model resolution — Resolve the custom name after the request has selected its provider.
+    - HTTP model replacement — Replace one top-level `model` string within a bounded body prefix and preparation deadline.
+    - Default insertion — Insert the default model into a JSON object body that names none.
+    - WebSocket model replacement — Replace top-level model names in client text messages while preserving binary and upstream messages.
+    - Strict allowlist — Refuse names the credential does not declare, and bodies whose model cannot be read within the prefix.
+    - Unavailable-target rejection — Refuse a custom model without a target for the selected provider rather than selecting another upstream.
 - Capacity and resource protection — Bound admitted traffic and resource use with immediate rejection on exhaustion.
   - Layered admission — Apply explicitly configured transport limits to new work.
     - Global concurrency — Limit the total number of admitted proxy exchanges.

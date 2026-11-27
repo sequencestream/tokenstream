@@ -18,6 +18,10 @@ import threading
 import time
 
 PAYLOAD = b'opaque\x00unknown{not-json}'
+TEST_MODEL = 'test-model'
+# A request names a custom model whose upstream name is the same, so the body
+# the upstream receives is byte-for-byte the body the client sent.
+REQUEST = b'{"model":"test-model","input":"opaque\\u0000unknown{not-json}"}'
 SSE = b'data: opaque\n\ndata: [DONE]\n\n'
 records = []
 active = 0
@@ -245,7 +249,7 @@ def runtime_bounds(data_port, admin_port, credential, auth, capacity, opened, pr
     held = []
     for _ in range(capacity - 2):
         connection = http.client.HTTPConnection('127.0.0.1', data_port, timeout=4)
-        connection.request('POST', '/v1/responses', PAYLOAD, dict(headers, **{'x-test-mode': 'hold'}))
+        connection.request('POST', '/v1/responses', REQUEST, dict(headers, **{'x-test-mode': 'hold'}))
         response = connection.getresponse()
         assert response.status == 200
         assert response.read(3) == SSE[:3]
@@ -260,7 +264,7 @@ def runtime_bounds(data_port, admin_port, credential, auth, capacity, opened, pr
         if index % 2:
             password = 'test-admin' if index % 4 == 1 else 'wrong-password'
             return exchange(admin_port, 'POST', '/admin/api/session', json.dumps({'name': 'admin', 'password': password}).encode())[0]
-        return exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0]
+        return exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0]
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
         futures = [executor.submit(authenticate, index) for index in range(16)]
         barrier.wait(timeout=5)
@@ -273,19 +277,19 @@ def runtime_bounds(data_port, admin_port, credential, auth, capacity, opened, pr
         assert all(status in (200, 401, 500, 503) for status in statuses), statuses
         assert 503 in statuses, statuses
     extra = http.client.HTTPConnection('127.0.0.1', data_port, timeout=4)
-    extra.request('POST', '/v1/responses', PAYLOAD, dict(headers, **{'x-test-mode': 'hold'}))
+    extra.request('POST', '/v1/responses', REQUEST, dict(headers, **{'x-test-mode': 'hold'}))
     response = extra.getresponse()
     assert response.status == 200
     opened += [response, extra]
     response.read(3)
-    status, _, body = exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)
+    status, _, body = exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)
     assert status == 503 and b'connection_limit_reached' in body
     metrics = exchange(admin_port, 'GET', '/metrics', headers=auth)[2]
     assert f'tokenstream_active_http_requests {capacity - 1}\n'.encode() in metrics, metrics
     assert b'tokenstream_active_websockets 1\n' in metrics, metrics
     response.close()
     extra.close()
-    wait_for(lambda: exchange(data_port, 'POST', '/v1/responses', PAYLOAD, headers)[0] == 200, 'capacity not released')
+    wait_for(lambda: exchange(data_port, 'POST', '/v1/responses', REQUEST, headers)[0] == 200, 'capacity not released')
 
 
 def start(directory, name, master_key, development=True):
@@ -340,10 +344,26 @@ def create_provider(admin_port, auth, name, protocol, endpoint):
     return json.loads(response)['id']
 
 
+def allow_model(admin_port, auth, provider_id, upstream_model):
+    """Allows one upstream model on a provider and returns its identifier."""
+    body = json.dumps(dict(upstream_model=upstream_model, cost_ratio='1')).encode()
+    status, _, response = exchange(
+        admin_port, 'POST', f'/admin/api/providers/{provider_id}/models', body, auth)
+    assert status == 201, response
+    return json.loads(response)['id']
+
+
 def issue_credential(admin_port, auth, account_id, provider_id, name):
-    """Issues a credential owned by an account and bound to a provider."""
+    """Issues a credential owned by an account and bound to a provider.
+
+    Its one custom model is the default, so a request that names no model is
+    sent upstream as the provider's allowed model.
+    """
+    model_id = allow_model(admin_port, auth, provider_id, TEST_MODEL)
+    models = [dict(name=TEST_MODEL, is_default=True, provider_model_ids=[model_id])]
     body = json.dumps(dict(account_id=account_id, name=name, provider_ids=[provider_id],
-                           default_provider_id=provider_id, status='enabled')).encode()
+                           default_provider_id=provider_id, status='enabled',
+                           models=models)).encode()
     status, _, response = exchange(admin_port, 'POST', '/admin/api/api-keys', body, auth)
     assert status == 201, response
     return json.loads(response)['api_key_secret']
@@ -379,7 +399,7 @@ def stored_key_recovery(directory, plain):
         auth = sign_in(admin_port)
         _, credential = provider_credential(
             admin_port, auth, 'recovery', 'openai', f'http://127.0.0.1:{plain.server_port}/prefix')
-        assert exchange(data_port, 'POST', '/v1/responses', PAYLOAD, {'authorization': 'Bearer ' + credential})[0] == 200
+        assert exchange(data_port, 'POST', '/v1/responses', REQUEST, {'authorization': 'Bearer ' + credential})[0] == 200
     finally:
         first.send_signal(signal.SIGINT)
         assert first.wait(timeout=5) == 0
@@ -387,7 +407,7 @@ def stored_key_recovery(directory, plain):
     # A restart that loses the stored key, or that stops serving, must fail here.
     second, data_port, admin_port = start(directory, 'recovery-first', '22' * 32)
     try:
-        status, _, body = exchange(data_port, 'POST', '/v1/responses', PAYLOAD, {'authorization': 'Bearer ' + credential})
+        status, _, body = exchange(data_port, 'POST', '/v1/responses', REQUEST, {'authorization': 'Bearer ' + credential})
         assert status == 200, (status, body)
     finally:
         second.send_signal(signal.SIGINT)
@@ -412,7 +432,7 @@ def shutdown_by_signal(directory, plain, stop, label):
         sock, stream = websocket(data_port, credential)
         opened += [stream, sock]
         hold = http.client.HTTPConnection('127.0.0.1', data_port, timeout=5)
-        hold.request('POST', '/v1/responses', PAYLOAD, {'authorization': 'Bearer ' + credential, 'x-test-mode': 'hold'})
+        hold.request('POST', '/v1/responses', REQUEST, {'authorization': 'Bearer ' + credential, 'x-test-mode': 'hold'})
         held = hold.getresponse()
         assert held.status == 200
         assert held.read(3) == SSE[:3], 'SSE must arrive while upstream remains open'
@@ -545,14 +565,14 @@ def run_case(directory, trusted, untrusted, plain, development, capacity=None):
         for path, key, native in [('/v1/chat/completions', openai, 'authorization'), ('/v1/responses', openai, 'authorization'), ('/v1/messages', anthropic, 'x-api-key')]:
             for mode in ['ordinary', 'sse', 'error']:
                 request_headers = {native: f'Bearer {key}' if native == 'authorization' else key, 'x-test-mode': mode, 'x-forwarded-for': 'forged'}
-                status, headers, body = exchange(data_port, 'POST', path + '?private=%2f+opaque', PAYLOAD, request_headers)
+                status, headers, body = exchange(data_port, 'POST', path + '?private=%2f+opaque', REQUEST, request_headers)
                 assert status == (429 if mode == 'error' else 200), (status, body)
                 assert body == (SSE if mode == 'sse' else PAYLOAD)
                 assert headers['x-request-id'].startswith('req_')
                 target, forwarded, received = records[-1]
                 forwarded = {k.lower(): v for k, v in forwarded.items()}
                 assert target == '/prefix' + path + '?private=%2f+opaque'
-                assert received == PAYLOAD
+                assert received == REQUEST
                 assert forwarded[native] == ('Bearer upstream-secret' if native == 'authorization' else 'upstream-secret')
                 assert forwarded['x-forwarded-for'] == '127.0.0.1'
                 assert key not in str(forwarded)
@@ -565,7 +585,7 @@ def run_case(directory, trusted, untrusted, plain, development, capacity=None):
         if not development:
             for name, endpoint in [('untrusted', f'https://localhost:{untrusted.server_port}'), ('hostname', f'https://127.0.0.1:{trusted.server_port}'), ('plaintext', f'https://localhost:{plain.server_port}')]:
                 key = provider(name, 'openai', endpoint)
-                status, _, body = exchange(data_port, 'POST', '/v1/responses', PAYLOAD, {'authorization': 'Bearer ' + key})
+                status, _, body = exchange(data_port, 'POST', '/v1/responses', REQUEST, {'authorization': 'Bearer ' + key})
                 assert status == 502, (name, status, body)
                 assert json.loads(body)['error']['code'] == 'upstream_connect_failed'
                 assert b'upstream-secret' not in body and key.encode() not in body
@@ -585,7 +605,7 @@ def run_case(directory, trusted, untrusted, plain, development, capacity=None):
             sock, stream = websocket(data_port, openai)
             opened += [stream, sock]
             hold = http.client.HTTPConnection('127.0.0.1', data_port, timeout=5)
-            hold.request('POST', '/v1/responses', PAYLOAD, {'authorization': 'Bearer ' + openai, 'x-test-mode': 'hold'})
+            hold.request('POST', '/v1/responses', REQUEST, {'authorization': 'Bearer ' + openai, 'x-test-mode': 'hold'})
             response = hold.getresponse()
             assert response.status == 200
             assert response.read(3) == SSE[:3], 'SSE must arrive while upstream remains open'
@@ -597,7 +617,7 @@ def run_case(directory, trusted, untrusted, plain, development, capacity=None):
             response.close()
             hold.close()
             wait_for(lambda: active == 1, 'HTTP cancellation left an upstream stream alive')
-            assert exchange(data_port, 'POST', '/v1/responses', PAYLOAD, {'authorization': 'Bearer ' + openai})[0] == 200
+            assert exchange(data_port, 'POST', '/v1/responses', REQUEST, {'authorization': 'Bearer ' + openai})[0] == 200
         started = time.monotonic()
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=4) == 0

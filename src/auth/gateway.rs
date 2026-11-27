@@ -28,7 +28,7 @@ use hyper::header::AUTHORIZATION;
 
 use crate::crypto::{GatewaySecretVerifier, SecretCipher};
 use crate::domain::{
-    AccountStatus, ApiKeyStatus, GatewayCredential, MAX_GATEWAY_CREDENTIAL_LEN, ModelAliasTable,
+    AccountStatus, ApiKeyStatus, GatewayCredential, MAX_GATEWAY_CREDENTIAL_LEN, ModelTable,
     ProtocolType, ProviderSnapshot, ProviderStatus,
 };
 
@@ -162,12 +162,12 @@ where
     }
 
     /// Produces separate transport and adapter contexts from one verified view.
-    /// Only the orchestrator receives alias configuration; forwarding receives
-    /// the transport snapshot and cannot consult model configuration.
+    /// Only the orchestrator receives the custom model table; forwarding
+    /// receives the transport snapshot and cannot consult model configuration.
     pub async fn prepare(
         &self,
         headers: &HeaderMap,
-    ) -> Result<(Arc<ProviderSnapshot>, ModelAliasTable), GatewayAuthError> {
+    ) -> Result<(Arc<ProviderSnapshot>, ModelTable), GatewayAuthError> {
         let (source, raw) = extract_credential(headers)?;
         let credential =
             GatewayCredential::parse(raw).map_err(|_| GatewayAuthError::MalformedCredential)?;
@@ -247,12 +247,12 @@ where
             .cipher
             .decrypt(provider.upstream_api_key_ciphertext())
             .map_err(|_| GatewayAuthError::Unavailable)?;
-        let aliases = configuration.aliases;
+        let models = configuration.models;
 
         // The admission bounds of both the credential and the selected provider
         // are frozen here, with the rest of the snapshot. A later limit edit
         // applies to new work and cannot reach what is already admitted. The
-        // alias table is frozen the same way: it names models for the provider
+        // model table is frozen the same way: it names models for the provider
         // already chosen and does not choose that provider.
         Ok((
             Arc::new(
@@ -267,7 +267,7 @@ where
                 .with_admission(provider.admission(), api_key.admission())
                 .with_health(provider.health()),
             ),
-            aliases,
+            models,
         ))
     }
 }

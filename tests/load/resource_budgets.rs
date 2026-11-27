@@ -115,14 +115,17 @@ async fn exhausted_password_work_fails_closed_as_busy() {
     let accounts = CredentialService::new(database.clone(), Argon2GatewaySecretVerifier::new());
     let account = bootstrap_account(&accounts).await;
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "busy".to_owned(),
-            vec![created.id()],
-            Some(created.id()),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "busy".to_owned(),
+                vec![created.id()],
+                Some(created.id()),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(support::test_models(&database, &[created.id()]).await),
+        )
         .await
         .expect("issue a credential");
     let work = PasswordWork::new(1);
@@ -459,7 +462,8 @@ async fn seed_consistent_lookup(
 ) -> (GatewayKeyId, i64, i64, i64) {
     use tokenstream::domain::{AccountRole, AccountStatus, PasswordHash, SecretCiphertext};
     use tokenstream::persistence::{
-        AccountRepository, ModelAliasRepository, NewAccount, NewApiKey, NewModelAlias, NewProvider,
+        AccountRepository, NewAccount, NewApiKey, NewApiKeyModel, NewProvider, NewProviderModel,
+        ProviderModelRepository,
     };
     let prefix = format!(
         "lookup-{}",
@@ -499,6 +503,19 @@ async fn seed_consistent_lookup(
             .unwrap(),
         );
     }
+    let mut targets = Vec::new();
+    for provider in &providers {
+        let model = database
+            .create_provider_model(NewProviderModel::new(
+                provider.id(),
+                provider.name().to_owned(),
+                tokenstream::domain::CostRatio::BASELINE,
+                chrono::Utc::now(),
+            ))
+            .await
+            .unwrap();
+        targets.push((provider.id(), model.id()));
+    }
     let key_id = GatewayKeyId::new(prefix).unwrap();
     let credential = ApiKeyRepository::create(
         database,
@@ -510,24 +527,17 @@ async fn seed_consistent_lookup(
             ApiKeyStatus::Enabled,
             None,
             None,
-            vec![providers[0].id()],
+            vec![providers[0].id(), providers[1].id()],
             chrono::Utc::now(),
-        ),
+        )
+        .with_models(vec![NewApiKeyModel::new(
+            "coding".to_owned(),
+            true,
+            targets,
+        )]),
     )
     .await
     .unwrap();
-    database
-        .create_model_alias(NewModelAlias::new(
-            account.id(),
-            "coding".to_owned(),
-            providers
-                .iter()
-                .map(|provider| (provider.id(), provider.name().to_owned()))
-                .collect(),
-            chrono::Utc::now(),
-        ))
-        .await
-        .unwrap();
     (
         key_id,
         credential.api_key().id().get(),
@@ -549,8 +559,8 @@ async fn assert_consistent_lookup(
     let provider = value.provider.unwrap();
     assert_eq!(value.credential.api_key().name(), provider.name());
     assert_eq!(
-        value.aliases.lookup("coding"),
-        tokenstream::domain::AliasLookup::Upstream(provider.name())
+        value.models.lookup("coding"),
+        tokenstream::domain::ModelLookup::Upstream(provider.name())
     );
     assert_eq!(
         value.account.unwrap().id(),
@@ -570,7 +580,7 @@ async fn exercise_consistent_lookup(database: tokenstream::persistence::Database
                     sqlx::query(&format!("UPDATE ts_api_key SET name = (SELECT name FROM ts_provider WHERE id = {provider}) WHERE id = {credential}")).execute(&mut *transaction).await.unwrap();
                     tokio::task::yield_now().await;
                     sqlx::query(&format!("DELETE FROM ts_api_key_provider WHERE api_key_id = {credential}")).execute(&mut *transaction).await.unwrap();
-                    sqlx::query(&format!("INSERT INTO ts_api_key_provider (api_key_id, provider_id, position) VALUES ({credential}, {provider}, 0)")).execute(&mut *transaction).await.unwrap();
+                    sqlx::query(&format!("INSERT INTO ts_api_key_provider (api_key_id, provider_id, order_seq) VALUES ({credential}, {provider}, 0)")).execute(&mut *transaction).await.unwrap();
                     transaction.commit().await.unwrap();
                 }};
             }

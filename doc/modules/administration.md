@@ -12,7 +12,7 @@ The control plane authenticates accounts, not a process-wide passphrase ([ADR 00
 
 The **bootstrap administrator** is the account that exists before any other, created from the configured administrator credentials when the store holds no account. It owns the credentials that predate accounts, and it can be neither disabled nor demoted, so a deployment always retains a way back into its own accounts.
 
-**Authorization is decided once per request**, from the session's account and role, before the route handler runs. A regular user reaches only its own credentials, model aliases, and request logs. Accounts, providers, and process settings are administrator surfaces, as is the operational exposition, and a regular user receives `403` on them rather than a `404` that would hide the resource's existence. A provider's health state and its maintenance control are part of the provider surface ([ADR 0018](../adr/0018-probe-derived-provider-isolation.md)): maintenance is a statement about which upstreams this gateway trusts, and a regular account has no standing to make one. A regular user naming another account on a write receives `403`; naming a non-existent account receives `404`.
+**Authorization is decided once per request**, from the session's account and role, before the route handler runs. A regular user reaches only its own credentials, including their custom models, and request logs, and may read provider allowlists and the cost baseline to choose targets. Accounts, provider writes, allowed-model and baseline writes, and process settings are administrator surfaces, as is the operational exposition, and a regular user receives `403` on them rather than a `404` that would hide the resource's existence. A provider's health state and its maintenance control are part of the provider surface ([ADR 0018](../adr/0018-probe-derived-provider-isolation.md)): maintenance is a statement about which upstreams this gateway trusts, and a regular account has no standing to make one. A regular user naming another account on a write receives `403`; naming a non-existent account receives `404`.
 
 The page renders only the surfaces the signed-in role may reach, so a regular user never sees a control it cannot use. Hiding is presentation, not enforcement: the API decides, and the page follows.
 
@@ -26,7 +26,7 @@ The page presents five views: credentials, providers, accounts, request logs, an
 
 From a credential row, the operator can open a debug dialog, mark a temporary condition on each bound provider, and send messages. A message goes to the provider the credential's routing selects; no model is named. The dialog shows three kinds of message together: the operator's text, the model's text when a provider returned some, and a debug note for the route or the failure. Changing a condition changes the next message and leaves earlier messages as they were. The dialog does not write provider health. It contacts an upstream only for one admitted completion, and it does not reveal a credential secret.
 
-Public paths and bodies are in the [architecture document](../architecture.md). Provider writes follow the [providers design](./providers.md), and alias writes follow the [model-alias design](./model-aliases.md). The page's visual language is specified under [Page presentation](#page-presentation); new operator surfaces follow that language rather than inventing a second look.
+Public paths and bodies are in the [architecture document](../architecture.md). Provider, allowed-model, and baseline writes follow the [providers design](./providers.md), and custom models are part of credential writes in the [credentials design](./credentials.md). The page's visual language is specified under [Page presentation](#page-presentation); new operator surfaces follow that language rather than inventing a second look.
 
 ## Core flows
 
@@ -37,7 +37,6 @@ sequenceDiagram
     participant G as Role gate
     participant P as Providers
     participant K as Credentials
-    participant Aliases as ModelAliases
     participant Logs as RequestLogs
 
     B->>C: GET page
@@ -57,10 +56,6 @@ sequenceDiagram
             C->>K: CSRF-checked write, owner-checked
             K-->>C: Redacted credential, plaintext once
             C-->>B: no-store JSON
-            B->>C: Create or edit an owned model alias
-            C->>Aliases: CSRF-checked write, owner-checked
-            Aliases-->>C: Alias and bounded targets
-            C-->>B: no-store JSON
             opt Regular user names another account
                 C-->>B: 403
             end
@@ -71,9 +66,9 @@ sequenceDiagram
             opt Edit names an invalid configuration
                 C-->>B: 400, nothing written
             end
-            opt Administrator edits a provider
+            opt Administrator edits a provider, its allowed models, or the baseline
                 C->>P: CSRF-checked write
-                P-->>C: Redacted provider
+                P-->>C: Redacted provider, allowed models, or baseline
                 C-->>B: no-store JSON
             end
             B->>C: Read or change process settings
@@ -98,11 +93,11 @@ A plaintext development origin drops only the secure cookie attribute. HTTP-only
 
 - The page never receives upstream secrets, gateway secrets after initial creation, password hashes, encryption material, or master-key plaintext.
 - A half-edited filter form never combines one condition set with another set's cursor.
-- Provider deletion that is blocked by log, binding, or model-alias association returns `409` with `provider_in_use` and directs the administrator to disable.
-- Creating a model alias when the account already holds the maximum of 100 returns `409` with `model_alias_limit`.
+- Provider deletion that is blocked by log, binding, or cost-baseline association returns `409` with `provider_in_use` and directs the administrator to disable.
+- Allowing more than the maximum of 200 models on one provider returns `409` with `provider_model_limit`.
 - Authorization is decided from the session before dispatch. A handler never decides whether the caller may reach it.
 - Only an administrator reads a provider's health state, edits its probe configuration, or enters and leaves maintenance.
-- A regular user reads and writes only its own credentials and model aliases, and sees only its own request logs.
+- A regular user reads and writes only its own credentials and their custom models, and sees only its own request logs.
 - The operational exposition is an administrator surface. It is served only to an authenticated administrator, is not cacheable, and is served at no data-plane path.
 - Disabling an account stops its new data-plane traffic immediately; already admitted streams keep running.
 - A credential's plaintext is returned exactly once, at creation and at rotation, to whichever account owns it.

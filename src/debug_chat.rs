@@ -53,6 +53,7 @@ pub async fn complete(
     endpoint: &Url,
     protocol: ProtocolType,
     api_key: &SecretString,
+    model: &str,
     messages: &[ChatTurn],
     connect_timeout: Duration,
     exchange_timeout: Duration,
@@ -67,7 +68,7 @@ pub async fn complete(
     let Ok(uri) = build_upstream_uri(endpoint, &route, None) else {
         return local_failure("target_invalid");
     };
-    let Ok(body) = request_body(protocol, messages) else {
+    let Ok(body) = request_body(protocol, model, messages) else {
         return local_failure("request_invalid");
     };
 
@@ -127,10 +128,10 @@ pub async fn complete(
 
 /// The JSON body of one completion. Fails closed when the body cannot be encoded.
 ///
-/// No `model` is named: the gateway does not invent one, so the selected
-/// provider applies its own default or reports that a model is required.
+/// `model` is the upstream name the provider allows, never a custom name.
 pub fn request_body(
     protocol: ProtocolType,
+    model: &str,
     messages: &[ChatTurn],
 ) -> Result<Vec<u8>, serde_json::Error> {
     let messages = messages
@@ -147,10 +148,12 @@ pub fn request_body(
         .collect::<Vec<_>>();
     let value = match protocol {
         ProtocolType::OpenAi => json!({
+            "model": model,
             "messages": messages,
             "stream": false,
         }),
         ProtocolType::Anthropic => json!({
+            "model": model,
             "max_tokens": 1024,
             "messages": messages,
         }),
@@ -255,9 +258,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_openai_body_names_no_model_and_does_not_stream() {
+    fn an_openai_body_names_the_upstream_model_and_does_not_stream() {
         let body = request_body(
             ProtocolType::OpenAi,
+            "gpt-upstream",
             &[ChatTurn {
                 role: ChatRole::User,
                 content: "hello".to_owned(),
@@ -265,7 +269,7 @@ mod tests {
         )
         .expect("body");
         let value: Value = serde_json::from_slice(&body).expect("json");
-        assert!(value.get("model").is_none());
+        assert_eq!(value["model"], "gpt-upstream");
         assert_eq!(value["stream"], false);
         assert_eq!(value["messages"][0]["role"], "user");
         assert_eq!(value["messages"][0]["content"], "hello");

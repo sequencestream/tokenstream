@@ -1318,7 +1318,7 @@ async fn a_client_text_map_rewrites_text_and_closes_without_forwarding_a_rejecti
                 "\"model\":\"gpt-5.2-codex\"",
             )))
         } else if text.contains("\"model\":\"writing\"") {
-            Err(tokenstream::telemetry::ProxyFailureCategory::ModelAliasUnavailable)
+            Err(tokenstream::telemetry::ProxyFailureCategory::ModelUnavailable)
         } else {
             Ok(None)
         }
@@ -1333,7 +1333,7 @@ async fn a_client_text_map_rewrites_text_and_closes_without_forwarding_a_rejecti
     downstream_client
         .send(Message::text(r#"{"model":"coding"}"#))
         .await
-        .expect("send an alias frame");
+        .expect("send a custom model frame");
     let Message::Text(rewritten) = next_message(&mut upstream_peer).await else {
         panic!("expected the rewritten text frame");
     };
@@ -1360,17 +1360,15 @@ async fn a_client_text_map_rewrites_text_and_closes_without_forwarding_a_rejecti
     downstream_client
         .send(Message::text(r#"{"model":"writing"}"#))
         .await
-        .expect("send an unavailable alias");
+        .expect("send an unavailable custom model");
     let close = next_message(&mut upstream_peer).await;
     let Message::Close(Some(frame)) = close else {
         panic!("expected a close instead of the rejected text, got {close:?}");
     };
     assert_eq!(u16::from(frame.code), 1008);
-    assert_eq!(frame.reason, "model_alias_unavailable");
+    assert_eq!(frame.reason, "model_unavailable");
     assert_eq!(
         relay_task.await.expect("relay task"),
-        RelayOutcome::ModelRejected(
-            tokenstream::telemetry::ProxyFailureCategory::ModelAliasUnavailable
-        )
+        RelayOutcome::ModelRejected(tokenstream::telemetry::ProxyFailureCategory::ModelUnavailable)
     );
 }

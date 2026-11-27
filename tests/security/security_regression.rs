@@ -54,7 +54,7 @@ async fn security_gate_keeps_secrets_out_and_closes_new_access_after_policy_chan
     let service = ProviderService::new(database.clone(), AesGcmCipher::new(&MASTER_KEY), false);
     let accounts = CredentialService::new(database.clone(), Argon2GatewaySecretVerifier::new());
     let authenticator = GatewayAuthenticator::new(
-        database,
+        database.clone(),
         AesGcmCipher::new(&MASTER_KEY),
         Argon2GatewaySecretVerifier::new(),
     );
@@ -71,7 +71,7 @@ async fn security_gate_keeps_secrets_out_and_closes_new_access_after_policy_chan
         .expect("create provider");
     let provider_id = created.id();
     let account = bootstrap_account(&accounts).await;
-    let issued = issue_api_key(&accounts, account.id(), vec![provider_id]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider_id]).await;
     let original_credential = issued.credential().render();
     let api_key_id = issued.api_key().api_key().id();
 
@@ -169,7 +169,7 @@ async fn security_gate_keeps_secrets_out_and_closes_new_access_after_policy_chan
     // provider status change could never do on its own. The bootstrap account
     // is protected, so a second account owns this credential.
     let (owner, _) = support::create_user_account(&accounts, "security-user").await;
-    let owned = issue_api_key(&accounts, owner.id(), vec![provider_id]).await;
+    let owned = issue_api_key(&accounts, &database, owner.id(), vec![provider_id]).await;
     let owned_credential = owned.credential().render();
     accounts
         .update_account(

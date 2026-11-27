@@ -1,4 +1,5 @@
-//! One account alias becomes a different upstream model on each selected provider.
+//! One credential custom model becomes a different upstream model on each
+//! selected provider, and nothing else reaches an upstream.
 //!
 //! The cases run the real gateway over a socket. A refusal is observed as the
 //! status and the error code, and as the upstream receiving nothing.
@@ -16,15 +17,12 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokenstream::DataPlaneService;
 use tokenstream::config::Config;
-use tokenstream::credentials::{CreateApiKeyRequest, CredentialService};
+use tokenstream::credentials::{CreateApiKeyRequest, CredentialService, CustomModelInput};
 use tokenstream::crypto::{AesGcmCipher, Argon2GatewaySecretVerifier, PasswordWork, SharedCipher};
 use tokenstream::domain::{
     ApiKeyStatus, ProtocolType, ProviderId, ProviderStatus, RequestId, SecretString,
 };
 use tokenstream::logging::channel;
-use tokenstream::model_aliases::{
-    CreateModelAliasRequest, ModelAliasService, ModelAliasTargetInput,
-};
 use tokenstream::persistence::Database;
 use tokenstream::persistence::sqlite::SqliteDatabase;
 use tokenstream::providers::{CreateProviderRequest, ProviderService};
@@ -37,7 +35,7 @@ use tokio::sync::Mutex;
 
 #[path = "../support/mod.rs"]
 mod support;
-use support::bootstrap_account;
+use support::{allow_model, bootstrap_account};
 
 const MASTER_KEY: [u8; 32] = [0x11; 32];
 const UPSTREAM_KEY: &str = "sk-upstream-secret-value";
@@ -190,45 +188,28 @@ async fn deploy_with_idle(idle_ms: u64) -> Deployment {
         .await
         .expect("create the second provider")
         .id();
+    let codex = allow_model(&sqlite, first, "gpt-5.2-codex").await;
+    let quoted = allow_model(&sqlite, first, "gpt\"5").await;
+    let sonnet = allow_model(&sqlite, second, "claude-sonnet").await;
+    let opus = allow_model(&sqlite, second, "claude-opus").await;
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "rewrite".to_owned(),
-            vec![first, second],
-            Some(first),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "rewrite".to_owned(),
+                vec![first, second],
+                Some(first),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(vec![
+                CustomModelInput::new("coding".to_owned(), true, vec![codex, sonnet]),
+                CustomModelInput::new("writing".to_owned(), false, vec![opus]),
+                CustomModelInput::new("quoted".to_owned(), false, vec![quoted]),
+            ]),
+        )
         .await
         .expect("issue the credential");
-    let aliases = ModelAliasService::new(sqlite);
-    aliases
-        .create(CreateModelAliasRequest::new(
-            account.id(),
-            "coding".to_owned(),
-            vec![
-                ModelAliasTargetInput::new(first, "gpt-5.2-codex".to_owned()),
-                ModelAliasTargetInput::new(second, "claude-sonnet".to_owned()),
-            ],
-        ))
-        .await
-        .expect("create the shared alias");
-    aliases
-        .create(CreateModelAliasRequest::new(
-            account.id(),
-            "writing".to_owned(),
-            vec![ModelAliasTargetInput::new(second, "claude-opus".to_owned())],
-        ))
-        .await
-        .expect("create the alias that misses the default provider");
-    aliases
-        .create(CreateModelAliasRequest::new(
-            account.id(),
-            "quoted".to_owned(),
-            vec![ModelAliasTargetInput::new(first, "gpt\"5".to_owned())],
-        ))
-        .await
-        .expect("create the alias whose upstream name needs escaping");
 
     let metrics = Metrics::default();
     let (logs, _worker) = channel(
@@ -373,21 +354,36 @@ async fn next_upstream(deployment: &Deployment) -> String {
     }
 }
 
+async fn refused(deployment: &Deployment, body: &str, code: &str) {
+    let (status, envelope) = post(deployment, None, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(envelope.contains(code), "{body}: {envelope}");
+    assert_eq!(deployment.upstream.hits.load(Ordering::SeqCst), 0, "{body}");
+}
+
 #[tokio::test]
-async fn an_alias_is_rewritten_for_the_selected_provider_only() {
+async fn only_custom_models_reach_an_upstream() {
     let deployment = deploy().await;
 
-    let (status, envelope) = post(&deployment, None, r#"{"model":"writing"}"#).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(envelope.contains("model_alias_unavailable"), "{envelope}");
+    refused(&deployment, r#"{"model":"writing"}"#, "model_unavailable").await;
+    refused(&deployment, r#"{"model":1}"#, "invalid_model_field").await;
+    refused(
+        &deployment,
+        r#"{"model":"gpt-5.2-codex"}"#,
+        "model_not_allowed",
+    )
+    .await;
+    refused(
+        &deployment,
+        r#"{"model":"unknown","n":1}"#,
+        "model_not_allowed",
+    )
+    .await;
+    refused(&deployment, "not-json", "model_not_allowed").await;
+    refused(&deployment, r#"{"n":1"#, "invalid_model_field").await;
+    let (_, envelope) = post(&deployment, None, r#"{"model":"writing"}"#).await;
     assert!(!envelope.contains("writing"), "{envelope}");
     assert!(!envelope.contains("claude-opus"), "{envelope}");
-    assert_eq!(deployment.upstream.hits.load(Ordering::SeqCst), 0);
-
-    let (status, envelope) = post(&deployment, None, r#"{"model":1}"#).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(envelope.contains("invalid_model_field"), "{envelope}");
-    assert_eq!(deployment.upstream.hits.load(Ordering::SeqCst), 0);
 
     let (status, _) = post(
         &deployment,
@@ -413,20 +409,33 @@ async fn an_alias_is_rewritten_for_the_selected_provider_only() {
         r#"{"model":"claude-sonnet","n":1}"#
     );
 
-    let (status, _) = post(&deployment, None, r#"{"model":"gpt-4o","n":1}"#).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        next_upstream(&deployment).await,
-        r#"{"model":"gpt-4o","n":1}"#
-    );
-
-    let (status, _) = post(&deployment, None, r#"{"n":1}"#).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(next_upstream(&deployment).await, r#"{"n":1}"#);
-
     let (status, _) = post(&deployment, None, r#"{"model":"quoted"}"#).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(next_upstream(&deployment).await, r#"{"model":"gpt\"5"}"#);
+}
+
+#[tokio::test]
+async fn a_request_without_a_model_receives_the_default_custom_model() {
+    let deployment = deploy().await;
+
+    let (status, _) = post(&deployment, None, r#"{"n":1}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next_upstream(&deployment).await,
+        r#"{"model":"gpt-5.2-codex","n":1}"#
+    );
+
+    let (status, _) = post(&deployment, Some(deployment.second), "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next_upstream(&deployment).await,
+        r#"{"model":"claude-sonnet"}"#
+    );
+
+    // A request without a body has no model to name and is passed through.
+    let (status, _) = post(&deployment, None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next_upstream(&deployment).await, "");
 }
 
 #[tokio::test]
@@ -461,7 +470,7 @@ async fn a_failed_upstream_exchange_is_counted_once_even_with_a_full_log_queue()
 }
 
 #[tokio::test]
-async fn a_slow_alias_prefix_times_out_before_any_upstream_contact_and_releases_capacity() {
+async fn a_slow_model_prefix_times_out_before_any_upstream_contact_and_releases_capacity() {
     let deployment = deploy_with_idle(100).await;
     let mut socket = TcpStream::connect(deployment.address).await.unwrap();
     socket.write_all(format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{{", deployment.credential).as_bytes()).await.unwrap();

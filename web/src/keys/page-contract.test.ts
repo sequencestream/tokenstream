@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { changeSetFor, editDraftFor, moveProvider, readExpiry, removeProvider } from './edit.ts'
+import { readModels } from './models.ts'
 import type { ApiKey } from '../api/client.ts'
 
 const stored: ApiKey = {
@@ -18,7 +19,23 @@ const stored: ApiKey = {
   max_concurrent_requests: 10,
   max_requests_per_second: 20,
   max_websockets: 5,
+  models: [
+    {
+      name: 'coding',
+      is_default: true,
+      targets: [
+        { provider_id: 1, provider_model_id: 11, upstream_model: 'gpt-5.2-codex' },
+        { provider_id: 2, provider_model_id: 21, upstream_model: 'claude-sonnet' },
+      ],
+    },
+  ],
   created_at: '2026-01-01T00:00:00Z',
+}
+
+function storedModels(draft: ReturnType<typeof editDraftFor>) {
+  const read = readModels(draft.models, draft.provider_ids)
+  assert.equal('error' in read, false)
+  return (read as { value: Parameters<typeof changeSetFor>[3] }).value
 }
 
 test('the page submits exactly the fields the credential edit accepts', () => {
@@ -36,11 +53,16 @@ test('the page submits exactly the fields the credential edit accepts', () => {
   const expiry = readExpiry(draft.expires_at)
   assert.equal('error' in expiry, false)
 
-  const payload = changeSetFor(draft, (expiry as { value: string | null }).value, {
-    max_concurrent_requests: Number(draft.bounds.max_concurrent_requests),
-    max_requests_per_second: null,
-    max_websockets: null,
-  })
+  const payload = changeSetFor(
+    draft,
+    (expiry as { value: string | null }).value,
+    {
+      max_concurrent_requests: Number(draft.bounds.max_concurrent_requests),
+      max_requests_per_second: null,
+      max_websockets: null,
+    },
+    storedModels(draft),
+  )
 
   // Exactly the keys the edit endpoint accepts, so a rename cannot slip a field
   // the contract does not carry.
@@ -48,6 +70,7 @@ test('the page submits exactly the fields the credential edit accepts', () => {
     'admission',
     'default_provider_id',
     'expires_at',
+    'models',
     'name',
     'provider_ids',
     'status',
@@ -61,6 +84,8 @@ test('the page submits exactly the fields the credential edit accepts', () => {
   assert.equal(payload.expires_at, null)
   assert.deepEqual(payload.provider_ids, [2])
   assert.equal(payload.default_provider_id, null)
+  // The dropped provider's target leaves with it; the whole set is replaced.
+  assert.deepEqual(payload.models, [{ name: 'coding', is_default: true, provider_model_ids: [21] }])
   assert.equal(payload.name, 'edited')
   assert.equal(payload.status, 'disabled')
   // A request body survives JSON unchanged.
@@ -71,11 +96,12 @@ test('the page carries an expiration when the operator sets one', () => {
   const draft = editDraftFor(stored)
   const expiry = readExpiry('2030-01-02T03:04')
   assert.equal('error' in expiry, false)
-  const payload = changeSetFor(draft, (expiry as { value: string }).value, {
-    max_concurrent_requests: null,
-    max_requests_per_second: null,
-    max_websockets: null,
-  })
+  const payload = changeSetFor(
+    draft,
+    (expiry as { value: string }).value,
+    { max_concurrent_requests: null, max_requests_per_second: null, max_websockets: null },
+    storedModels(draft),
+  )
   assert.equal(typeof payload.expires_at, 'string')
   assert.equal(Number.isNaN(new Date(payload.expires_at as string).getTime()), false)
 })

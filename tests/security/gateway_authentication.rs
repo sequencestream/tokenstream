@@ -5,17 +5,16 @@ use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, HeaderValue};
 use tokenstream::auth::{GatewayAuthError, GatewayAuthenticator};
 use tokenstream::credentials::CredentialService;
+use tokenstream::credentials::CustomModelInput;
 use tokenstream::credentials::{CreateApiKeyRequest, UpdateAccountRequest, UpdateApiKeyRequest};
 use tokenstream::crypto::{AesGcmCipher, Argon2GatewaySecretVerifier};
+use tokenstream::domain::ModelLookup;
 use tokenstream::domain::{
-    AccountStatus, AliasLookup, ApiKeyStatus, GATEWAY_SECRET_LENGTH, GatewayCredential,
-    GatewayKeyId, ProtocolType, ProviderHealthState, ProviderStatus, SecretString,
+    AccountStatus, ApiKeyStatus, GATEWAY_SECRET_LENGTH, GatewayCredential, GatewayKeyId,
+    ProtocolType, ProviderHealthState, ProviderStatus, SecretString,
 };
-use tokenstream::model_aliases::{
-    CreateModelAliasRequest, ModelAliasService, ModelAliasTargetInput, UpdateModelAliasRequest,
-};
-use tokenstream::persistence::ProviderRepository;
 use tokenstream::persistence::sqlite::SqliteDatabase;
+use tokenstream::persistence::{ProviderModelRepository, ProviderModelUpdate, ProviderRepository};
 use tokenstream::providers::{CreateProviderRequest, ProviderService, UpdateProviderRequest};
 
 const MASTER_KEY: [u8; 32] = [0x5c; 32];
@@ -130,8 +129,9 @@ async fn authenticates_each_provider_native_credential_into_a_snapshot() {
         .await
         .expect("create anthropic provider");
 
-    let openai_key = issue_api_key(&accounts, account.id(), vec![openai.id()]).await;
-    let anthropic_key = issue_api_key(&accounts, account.id(), vec![anthropic.id()]).await;
+    let openai_key = issue_api_key(&accounts, &database, account.id(), vec![openai.id()]).await;
+    let anthropic_key =
+        issue_api_key(&accounts, &database, account.id(), vec![anthropic.id()]).await;
 
     let snapshot = authenticator
         .authenticate(&with_bearer(&render(&openai_key)))
@@ -185,14 +185,17 @@ async fn one_credential_selects_exactly_one_bound_provider() {
         .expect("create second provider");
 
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "both".to_owned(),
-            vec![first.id(), second.id()],
-            Some(first.id()),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "both".to_owned(),
+                vec![first.id(), second.id()],
+                Some(first.id()),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(support::test_models(&database, &[first.id(), second.id()]).await),
+        )
         .await
         .expect("issue a credential bound to both providers");
     let credential = render(&issued);
@@ -269,7 +272,7 @@ async fn a_credential_without_a_default_or_selection_fails_closed() {
     );
 
     // With a selection naming the only bound provider the request succeeds.
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let snapshot = authenticator
         .authenticate(&with_selection(&render(&issued), provider.id().get()))
         .await
@@ -295,7 +298,7 @@ async fn snapshots_are_request_local_and_new_requests_observe_edits() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = render(&issued);
 
     let snapshot = authenticator
@@ -331,13 +334,12 @@ async fn snapshots_are_request_local_and_new_requests_observe_edits() {
 }
 
 #[tokio::test]
-async fn a_snapshot_freezes_alias_names_for_the_selected_provider() {
+async fn a_snapshot_freezes_custom_model_names_for_the_selected_provider() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let database = sqlite_database(&directory.path().join("aliases.db")).await;
+    let database = sqlite_database(&directory.path().join("models.db")).await;
     let service = service(database.clone());
     let accounts = credentials(database.clone());
-    let aliases = ModelAliasService::new(database.clone());
-    let authenticator = authenticator(database);
+    let authenticator = authenticator(database.clone());
     let account = bootstrap_account(&accounts).await;
 
     let first = service
@@ -358,83 +360,74 @@ async fn a_snapshot_freezes_alias_names_for_the_selected_provider() {
         ))
         .await
         .expect("create second provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![first.id(), second.id()]).await;
+    let codex = support::allow_model(&database, first.id(), "gpt-5.2-codex").await;
+    let sonnet = support::allow_model(&database, second.id(), "claude-sonnet").await;
+    let opus = support::allow_model(&database, second.id(), "claude-opus").await;
+    let issued = accounts
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "models".to_owned(),
+                vec![first.id(), second.id()],
+                None,
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(vec![
+                CustomModelInput::new("coding".to_owned(), true, vec![codex, sonnet]),
+                CustomModelInput::new("writing".to_owned(), false, vec![opus]),
+            ]),
+        )
+        .await
+        .expect("issue a credential with custom models");
     let credential = render(&issued);
-    let created = aliases
-        .create(CreateModelAliasRequest::new(
-            account.id(),
-            "coding".to_owned(),
-            vec![
-                ModelAliasTargetInput::new(first.id(), "gpt-5.2-codex".to_owned()),
-                ModelAliasTargetInput::new(second.id(), "claude-sonnet".to_owned()),
-            ],
-        ))
-        .await
-        .expect("create shared alias");
-    aliases
-        .create(CreateModelAliasRequest::new(
-            account.id(),
-            "writing".to_owned(),
-            vec![ModelAliasTargetInput::new(
-                second.id(),
-                "claude-opus".to_owned(),
-            )],
-        ))
-        .await
-        .expect("create alias without the first provider");
 
-    let (snapshot, frozen_aliases) = authenticator
+    let (snapshot, frozen) = authenticator
         .prepare(&with_selection(&credential, first.id().get()))
         .await
         .expect("authenticate the first provider");
     assert_eq!(
-        frozen_aliases.lookup("coding"),
-        AliasLookup::Upstream("gpt-5.2-codex")
+        frozen.lookup("coding"),
+        ModelLookup::Upstream("gpt-5.2-codex")
     );
-    assert_eq!(frozen_aliases.lookup("writing"), AliasLookup::Unavailable);
-    assert_eq!(
-        frozen_aliases.lookup("gpt-5.2-codex"),
-        AliasLookup::Passthrough
-    );
-    let rendered = format!("{snapshot:?}");
+    assert_eq!(frozen.lookup("writing"), ModelLookup::Unavailable);
+    assert_eq!(frozen.lookup("gpt-5.2-codex"), ModelLookup::NotAllowed);
+    let rendered = format!("{snapshot:?} {frozen:?}");
     assert!(!rendered.contains("coding"));
     assert!(!rendered.contains("gpt-5.2-codex"));
     assert!(!rendered.contains("writing"));
 
-    aliases
-        .update(
-            created.alias().id(),
-            UpdateModelAliasRequest::new().with_targets(vec![
-                ModelAliasTargetInput::new(first.id(), "gpt-5.3-codex".to_owned()),
-                ModelAliasTargetInput::new(second.id(), "claude-sonnet".to_owned()),
-            ]),
+    database
+        .update_provider_model(
+            codex,
+            ProviderModelUpdate::new(Utc::now()).with_upstream_model("gpt-5.3-codex".to_owned()),
         )
         .await
-        .expect("edit the alias after the snapshot");
+        .expect("rename the upstream model after the snapshot");
     assert_eq!(
-        frozen_aliases.lookup("coding"),
-        AliasLookup::Upstream("gpt-5.2-codex")
+        frozen.lookup("coding"),
+        ModelLookup::Upstream("gpt-5.2-codex")
     );
 
-    let (_, refreshed_aliases) = authenticator
+    let (_, refreshed) = authenticator
         .prepare(&with_selection(&credential, first.id().get()))
         .await
         .expect("authenticate after the edit");
     assert_eq!(
-        refreshed_aliases.lookup("coding"),
-        AliasLookup::Upstream("gpt-5.3-codex")
+        refreshed.lookup("coding"),
+        ModelLookup::Upstream("gpt-5.3-codex")
     );
-    let (_, other_aliases) = authenticator
+    let (_, other) = authenticator
         .prepare(&with_selection(&credential, second.id().get()))
         .await
         .expect("authenticate the second provider");
     assert_eq!(
-        other_aliases.lookup("coding"),
-        AliasLookup::Upstream("claude-sonnet")
+        other.lookup("coding"),
+        ModelLookup::Upstream("claude-sonnet")
     );
     assert_eq!(
-        other_aliases.lookup("writing"),
-        AliasLookup::Upstream("claude-opus")
+        other.lookup("writing"),
+        ModelLookup::Upstream("claude-opus")
     );
 }
 
@@ -457,7 +450,7 @@ async fn disabling_an_account_stops_its_traffic_without_touching_its_credentials
         .expect("create provider");
 
     let (user, _) = support::create_user_account(&accounts, "alice").await;
-    let issued = issue_api_key(&accounts, user.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, user.id(), vec![provider.id()]).await;
     let credential = render(&issued);
     authenticator
         .authenticate(&with_bearer(&credential))
@@ -516,15 +509,19 @@ async fn expired_and_disabled_credentials_fail_before_upstream_contact() {
     assert_eq!(already_expired.to_string(), "expiration is invalid");
 
     // A credential whose expiration passes while it is stored fails new work.
+    let models = support::test_models(&database, &[provider.id()]).await;
     let soon = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "briefly-valid".to_owned(),
-            vec![provider.id()],
-            None,
-            Some(Utc::now() + chrono::Duration::milliseconds(1)),
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "briefly-valid".to_owned(),
+                vec![provider.id()],
+                None,
+                Some(Utc::now() + chrono::Duration::milliseconds(1)),
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(models),
+        )
         .await
         .expect("issue a credential that expires immediately");
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -536,7 +533,7 @@ async fn expired_and_disabled_credentials_fail_before_upstream_contact() {
         GatewayAuthError::KeyExpired
     );
 
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = render(&issued);
     accounts
         .update_api_key(
@@ -573,7 +570,7 @@ async fn rejects_missing_duplicate_and_conflicting_credentials() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = render(&issued);
 
     assert_eq!(
@@ -642,7 +639,7 @@ async fn rejects_unknown_and_wrong_secrets() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = issued.credential();
 
     let unknown = GatewayCredential::new(
@@ -706,7 +703,7 @@ async fn the_native_credential_header_follows_the_resolved_provider() {
         .await
         .expect("create anthropic provider");
 
-    let openai_key = issue_api_key(&accounts, account.id(), vec![openai.id()]).await;
+    let openai_key = issue_api_key(&accounts, &database, account.id(), vec![openai.id()]).await;
     assert_eq!(
         authenticator
             .authenticate(&with_api_key(&render(&openai_key)))
@@ -715,7 +712,8 @@ async fn the_native_credential_header_follows_the_resolved_provider() {
         GatewayAuthError::ConflictingCredential
     );
 
-    let anthropic_key = issue_api_key(&accounts, account.id(), vec![anthropic.id()]).await;
+    let anthropic_key =
+        issue_api_key(&accounts, &database, account.id(), vec![anthropic.id()]).await;
     assert_eq!(
         authenticator
             .authenticate(&with_bearer(&render(&anthropic_key)))
@@ -743,7 +741,7 @@ async fn a_disabled_provider_is_still_selectable_and_reported_as_disabled() {
         ))
         .await
         .expect("create disabled provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
 
     // The binding is still configuration, so resolution succeeds and the
     // failure is the provider's own disabled status rather than a missing
@@ -774,7 +772,7 @@ async fn maintenance_refuses_new_work_without_changing_an_existing_snapshot() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = render(&issued);
     let snapshot = authenticator
         .authenticate(&with_bearer(&credential))
@@ -821,7 +819,7 @@ async fn isolation_refuses_new_work_without_changing_an_existing_snapshot() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = render(&issued);
     let snapshot = authenticator
         .authenticate(&with_bearer(&credential))
@@ -877,7 +875,7 @@ async fn rotating_a_credential_invalidates_the_previous_secret() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let previous = render(&issued);
     authenticator
         .authenticate(&with_bearer(&previous))
@@ -922,7 +920,7 @@ async fn successful_and_failed_authentication_never_render_secrets() {
         ))
         .await
         .expect("create provider");
-    let issued = issue_api_key(&accounts, account.id(), vec![provider.id()]).await;
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
     let credential = issued.credential();
 
     let snapshot = authenticator

@@ -201,6 +201,29 @@ async function createProvider(page, name) {
   await page.getByRole('row').filter({ hasText: name }).waitFor()
 }
 
+/** The upstream model every provider in the suite allows. */
+const UPSTREAM_MODEL = 'browser-model'
+
+/** Allows the suite's upstream model on a provider from its models panel. */
+async function allowModel(page, providerName) {
+  await page.getByRole('button', { name: 'Providers' }).click()
+  const toggle = page
+    .getByRole('row')
+    .filter({ has: page.getByRole('cell', { name: providerName, exact: true }) })
+    .getByRole('button', { name: 'Models', exact: true })
+  await toggle.click()
+  const panel = page.locator('tr.models-row')
+  await panel.getByRole('heading', { name: `Models allowed on ${providerName}` }).waitFor()
+  await panel.getByText('No models are allowed yet').waitFor()
+  await panel.getByPlaceholder('Upstream model').fill(UPSTREAM_MODEL)
+  await panel.getByPlaceholder('Cost ratio').fill('2.5')
+  await panel.getByRole('button', { name: 'Allow model' }).click()
+  await page.getByRole('status').filter({ hasText: 'Model allowed.' }).waitFor()
+  assert.equal(await panel.locator('input[aria-label="Upstream model name"]').first().inputValue(), UPSTREAM_MODEL)
+  await toggle.click()
+  await panel.waitFor({ state: 'detached' })
+}
+
 /** Issues a credential bound to one provider, returning its one-time plaintext. */
 /** The admission bounds the suite issues every credential with. */
 const CREDENTIAL_BOUNDS = { maxConcurrent: 4, maxRate: 20, maxWebsockets: 2 }
@@ -211,6 +234,11 @@ async function issueCredential(page, providerName, keyName) {
   const dialog = page.getByRole('dialog', { name: 'Issue credential' })
   await dialog.getByPlaceholder('ci').fill(keyName)
   await dialog.locator('.binding').filter({ hasText: providerName }).locator('input').check()
+  // A credential with no custom model accepts nothing, so the dialog names one.
+  await dialog.getByLabel('Model name').fill('coding')
+  await dialog
+    .getByLabel(`Upstream model of coding on ${providerName}`)
+    .selectOption({ label: `${providerName}: ${UPSTREAM_MODEL}` })
   await dialog.getByLabel('Max concurrent requests').fill(String(CREDENTIAL_BOUNDS.maxConcurrent))
   await dialog.getByLabel('Max requests per second').fill(String(CREDENTIAL_BOUNDS.maxRate))
   await dialog.getByLabel('Max WebSocket connections').fill(String(CREDENTIAL_BOUNDS.maxWebsockets))
@@ -282,7 +310,7 @@ async function editCredentialInPlace(page, keyName, providerName, label, issuedC
 
   // Rename the credential, disable it, retune two bounds, and clear the third.
   const editedName = `ci-edited-${label}`
-  await editRow.getByLabel('Name').fill(editedName)
+  await editRow.getByLabel('Name', { exact: true }).fill(editedName)
   await editRow.getByLabel('Status').selectOption('disabled')
   await editRow.getByLabel('Max concurrent requests').fill('6')
   await editRow.getByLabel('Max requests per second').fill('9')
@@ -327,7 +355,7 @@ async function editCredentialInPlace(page, keyName, providerName, label, issuedC
   const bindingRow = credentialEditRow()
   await bindingRow.waitFor()
   await bindingRow.getByRole('checkbox', { name: `Add browser-ordered-${label}` }).check()
-  await bindingRow.getByLabel('Default').selectOption({ label: `browser-ordered-${label}` })
+  await bindingRow.locator('.row-bindings').getByLabel('Default').selectOption({ label: `browser-ordered-${label}` })
   await bindingRow.getByRole('button', { name: 'Save changes' }).click()
 
   const boundRow = page
@@ -343,7 +371,7 @@ async function editCredentialInPlace(page, keyName, providerName, label, issuedC
   await boundRow.getByRole('button', { name: 'Edit' }).click()
   const discardRow = credentialEditRow()
   await discardRow.waitFor()
-  await discardRow.getByLabel('Name').fill('discarded-name')
+  await discardRow.getByLabel('Name', { exact: true }).fill('discarded-name')
   await discardRow.getByRole('button', { name: 'Cancel' }).click()
   await boundRow.getByRole('cell', { name: editedName, exact: true }).waitFor()
   assert.equal(await page.getByText('discarded-name').count(), 0)
@@ -426,10 +454,23 @@ async function runSuite(browser, origin, label) {
     assert.equal(await page.getByPlaceholder('primary-openai').count(), 0)
     await createProvider(page, providerName)
     assert.equal(await page.locator('.credential-card').count(), 0)
+    await allowModel(page, providerName)
+
+    // The baseline is chosen in settings; every ratio is then measured against it.
+    await page.getByRole('button', { name: 'Settings' }).click()
+    await page.getByLabel('Baseline model').selectOption({ label: `${UPSTREAM_MODEL} · 2.5` })
+    await page.getByRole('button', { name: 'Set baseline' }).click()
+    await page.getByRole('status').filter({ hasText: 'Baseline changed.' }).waitFor()
+    await page.getByLabel('Baseline model').locator('option:checked', { hasText: `${UPSTREAM_MODEL} · 1` }).waitFor({ state: 'attached' })
 
     const keyName = `ci-${label}`
     const createdCredential = await issueCredential(page, providerName, keyName)
     assert.match(createdCredential, /^.+\..+$/)
+    await page
+      .getByRole('row')
+      .filter({ has: page.getByRole('cell', { name: keyName, exact: true }) })
+      .getByRole('cell', { name: `coding (default) → ${providerName}: ${UPSTREAM_MODEL}` })
+      .waitFor()
     assert.deepEqual(await storedCredentialTraces(page, createdCredential), {
       local: false,
       session: false,

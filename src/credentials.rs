@@ -1,11 +1,12 @@
 //! Account and credential administration service.
 //!
 //! Accounts are the principals that own data-plane credentials and sign into the
-//! control plane. Credentials are issued, rotated, bound to providers, enabled,
-//! disabled, expired, and deleted here. The service holds no secret in a form
+//! control plane. Credentials are issued, rotated, bound to providers, given
+//! custom models, enabled, disabled, expired, and deleted here. The service holds no secret in a form
 //! that outlives the call: a generated plaintext is returned from the issuance
 //! result and never stored, logged, or rendered by diagnostics.
 
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -15,13 +16,18 @@ use chrono::{DateTime, Utc};
 use crate::crypto::{GatewaySecretVerifier, PasswordWork, PasswordWorkError};
 use crate::domain::{
     Account, AccountId, AccountRole, AccountStatus, ApiKeyId, ApiKeyStatus, ApiKeyWithBindings,
-    CredentialAdmission, GatewayCredential, MAX_ACCOUNT_NAME_LEN, ProviderId, SecretString,
+    CredentialAdmission, GatewayCredential, MAX_ACCOUNT_NAME_LEN, ProviderId, ProviderModelId,
+    SecretString,
 };
 use crate::persistence::{
     AccountListRequest, AccountPage, AccountRepository, AccountUpdate, ApiKeyListRequest,
-    ApiKeyPage, ApiKeyRepository, ApiKeyUpdate, MAX_API_KEY_PROVIDERS, NewAccount, NewApiKey,
-    RepositoryError,
+    ApiKeyPage, ApiKeyRepository, ApiKeyUpdate, MAX_API_KEY_MODELS, MAX_API_KEY_PROVIDERS,
+    NewAccount, NewApiKey, NewApiKeyModel, ProviderModelRepository, RepositoryError,
 };
+use crate::provider_models::validate_model_name;
+
+/// Longest accepted caller-facing custom model name, counted in bytes.
+pub const MAX_CUSTOM_MODEL_NAME_LEN: usize = 100;
 
 /// Longest accepted generated password, counted in bytes.
 pub const MAX_PASSWORD_LEN: usize = 1024;
@@ -46,6 +52,14 @@ pub enum CredentialServiceError {
     InvalidAdmissionBound,
     /// A named provider does not exist.
     ProviderNotFound,
+    /// The custom model set is empty or too large, a name is invalid or
+    /// repeated, the set does not have exactly one default, or a custom model
+    /// has no target or two targets on one provider.
+    InvalidModels,
+    /// A custom model targets a provider model that does not exist.
+    ProviderModelNotFound,
+    /// A custom model targets a provider outside the credential's providers.
+    ModelTargetOutsideProviders,
     /// The expiration is not a valid instant.
     InvalidExpiry,
     /// Compute or database capacity for this change is exhausted.
@@ -63,8 +77,7 @@ pub enum CredentialServiceError {
     Conflict,
     /// No record exists for the given identifier.
     NotFound,
-    /// The record is referenced by request logs or a model alias and cannot be
-    /// deleted.
+    /// The record is referenced by other records and cannot be deleted.
     InUse,
     /// The edit named no writable field, so nothing was changed.
     NoFieldsToUpdate,
@@ -84,6 +97,11 @@ impl fmt::Display for CredentialServiceError {
                 "default provider must be one of the allowed providers"
             }
             Self::ProviderNotFound => "provider was not found",
+            Self::InvalidModels => "custom model configuration is invalid",
+            Self::ProviderModelNotFound => "provider model was not found",
+            Self::ModelTargetOutsideProviders => {
+                "a custom model targets a provider outside the credential's providers"
+            }
             Self::InvalidExpiry => "expiration is invalid",
             Self::Busy => "credential service has no spare capacity",
             Self::BootstrapProtected => "the bootstrap administrator cannot be changed this way",
@@ -91,7 +109,7 @@ impl fmt::Display for CredentialServiceError {
             Self::InvalidCredentials => "invalid credentials",
             Self::Conflict => "record conflicts with existing data",
             Self::NotFound => "record was not found",
-            Self::InUse => "record is referenced by request logs or a model alias",
+            Self::InUse => "record is referenced by other records",
             Self::NoFieldsToUpdate => "the edit named no writable field",
             Self::Storage => "record could not be persisted",
         };
@@ -188,6 +206,27 @@ impl CreatedAccount {
     }
 }
 
+/// One caller-facing custom model and the provider models it resolves to.
+///
+/// Each provider model names its provider, so a custom model resolves to at
+/// most one model on every provider and to none on the rest.
+#[derive(Clone, Debug)]
+pub struct CustomModelInput {
+    name: String,
+    is_default: bool,
+    provider_model_ids: Vec<ProviderModelId>,
+}
+
+impl CustomModelInput {
+    pub fn new(name: String, is_default: bool, provider_model_ids: Vec<ProviderModelId>) -> Self {
+        Self {
+            name,
+            is_default,
+            provider_model_ids,
+        }
+    }
+}
+
 /// A new credential bound to a set of providers.
 pub struct CreateApiKeyRequest {
     account_id: AccountId,
@@ -197,6 +236,7 @@ pub struct CreateApiKeyRequest {
     expires_at: Option<DateTime<Utc>>,
     status: ApiKeyStatus,
     admission: CredentialAdmission,
+    models: Vec<CustomModelInput>,
 }
 
 impl CreateApiKeyRequest {
@@ -216,6 +256,7 @@ impl CreateApiKeyRequest {
             expires_at,
             status,
             admission: CredentialAdmission::default(),
+            models: Vec::new(),
         }
     }
 
@@ -223,6 +264,12 @@ impl CreateApiKeyRequest {
     /// capacity that belongs to the callers around it.
     pub fn with_admission(mut self, admission: CredentialAdmission) -> Self {
         self.admission = admission;
+        self
+    }
+
+    /// The custom models; only these names are accepted from callers.
+    pub fn with_models(mut self, models: Vec<CustomModelInput>) -> Self {
+        self.models = models;
         self
     }
 }
@@ -236,6 +283,7 @@ pub struct UpdateApiKeyRequest {
     provider_ids: Option<Vec<ProviderId>>,
     default_provider_id: Option<Option<ProviderId>>,
     admission: Option<CredentialAdmission>,
+    models: Option<Vec<CustomModelInput>>,
 }
 
 impl UpdateApiKeyRequest {
@@ -276,6 +324,12 @@ impl UpdateApiKeyRequest {
         self
     }
 
+    /// Replaces the whole custom model set.
+    pub fn with_models(mut self, models: Vec<CustomModelInput>) -> Self {
+        self.models = Some(models);
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.name.is_none()
             && self.status.is_none()
@@ -283,6 +337,7 @@ impl UpdateApiKeyRequest {
             && self.provider_ids.is_none()
             && self.default_provider_id.is_none()
             && self.admission.is_none()
+            && self.models.is_none()
     }
 
     /// The named name, if this edit names one.
@@ -363,7 +418,10 @@ pub struct CredentialService<R, V> {
 
 impl<R, V> CredentialService<R, V>
 where
-    R: AccountRepository + ApiKeyRepository + crate::persistence::ProviderRepository,
+    R: AccountRepository
+        + ApiKeyRepository
+        + crate::persistence::ProviderRepository
+        + ProviderModelRepository,
     V: GatewaySecretVerifier + 'static,
 {
     pub fn new(repository: R, verifier: V) -> Self {
@@ -586,6 +644,7 @@ where
 
         // The owning account must exist, so a credential never dangles.
         self.get_account(request.account_id).await?;
+        let models = self.validate_models(request.models, &provider_ids).await?;
 
         let (credential, hash) = self.issue_secret().await?;
         let api_key = ApiKeyRepository::create(
@@ -601,7 +660,8 @@ where
                 provider_ids,
                 Utc::now(),
             )
-            .with_admission(request.admission),
+            .with_admission(request.admission)
+            .with_models(models),
         )
         .await
         .map_err(map_repository_error)?;
@@ -610,9 +670,10 @@ where
 
     /// Applies a partial credential edit.
     ///
-    /// When the caller replaces the allowed set, the stored default is rechecked
-    /// against the new set, so an edit can never leave a default pointing
-    /// outside the providers the credential may reach.
+    /// When the caller replaces the allowed set, the stored default and the
+    /// custom model targets are rechecked against the new set, so an edit can
+    /// never leave either pointing outside the providers the credential may
+    /// reach.
     pub async fn update_api_key(
         &self,
         id: ApiKeyId,
@@ -636,11 +697,12 @@ where
             Some(name) => Some(validate_name(name.to_owned())?),
             None => None,
         };
-        let request = match validated_name {
+        let mut request = match validated_name {
             Some(name) => request.with_name(name),
             None => request,
         };
-        let update = request.into_update();
+        let models = request.models.take();
+        let mut update = request.into_update();
 
         let mut allowed: Vec<ProviderId> = current
             .bindings()
@@ -661,6 +723,24 @@ where
             && !allowed.contains(&default_provider_id)
         {
             return Err(CredentialServiceError::DefaultNotInProviderSet);
+        }
+
+        match models {
+            Some(models) => {
+                update = update.with_models(self.validate_models(models, &allowed).await?);
+            }
+            None if update.provider_ids().is_some() => {
+                let outside = current.models().iter().any(|model| {
+                    model
+                        .targets()
+                        .iter()
+                        .any(|target| !allowed.contains(&target.provider_id()))
+                });
+                if outside {
+                    return Err(CredentialServiceError::ModelTargetOutsideProviders);
+                }
+            }
+            None => {}
         }
 
         ApiKeyRepository::update(&self.repository, id, update)
@@ -775,6 +855,67 @@ where
             .map(|provider| provider.is_some())
     }
 
+    /// Checks a whole custom model set against the credential's providers.
+    ///
+    /// The set is non-empty and bounded, names are valid and distinct, exactly
+    /// one model is the default, and every model targets at least one existing
+    /// provider model, at most one per provider, all within `provider_ids`.
+    async fn validate_models(
+        &self,
+        models: Vec<CustomModelInput>,
+        provider_ids: &[ProviderId],
+    ) -> Result<Vec<NewApiKeyModel>, CredentialServiceError> {
+        if models.is_empty()
+            || models.len() > MAX_API_KEY_MODELS
+            || models.iter().filter(|model| model.is_default).count() != 1
+        {
+            return Err(CredentialServiceError::InvalidModels);
+        }
+        let mut requested = HashSet::new();
+        for model in &models {
+            if model.provider_model_ids.is_empty()
+                || model.provider_model_ids.len() > MAX_API_KEY_PROVIDERS
+            {
+                return Err(CredentialServiceError::InvalidModels);
+            }
+            requested.extend(model.provider_model_ids.iter().copied());
+        }
+        let requested: Vec<ProviderModelId> = requested.into_iter().collect();
+        let providers_of: HashMap<ProviderModelId, ProviderId> = self
+            .repository
+            .find_provider_models(&requested)
+            .await
+            .map_err(map_repository_error)?
+            .iter()
+            .map(|model| (model.id(), model.provider_id()))
+            .collect();
+
+        let mut names = HashSet::with_capacity(models.len());
+        let mut validated = Vec::with_capacity(models.len());
+        for model in models {
+            let name = validate_model_name(&model.name, MAX_CUSTOM_MODEL_NAME_LEN)
+                .ok_or(CredentialServiceError::InvalidModels)?;
+            if !names.insert(name.clone()) {
+                return Err(CredentialServiceError::InvalidModels);
+            }
+            let mut targets = Vec::with_capacity(model.provider_model_ids.len());
+            for provider_model_id in model.provider_model_ids {
+                let provider_id = *providers_of
+                    .get(&provider_model_id)
+                    .ok_or(CredentialServiceError::ProviderModelNotFound)?;
+                if !provider_ids.contains(&provider_id) {
+                    return Err(CredentialServiceError::ModelTargetOutsideProviders);
+                }
+                if targets.iter().any(|(seen, _)| *seen == provider_id) {
+                    return Err(CredentialServiceError::InvalidModels);
+                }
+                targets.push((provider_id, provider_model_id));
+            }
+            validated.push(NewApiKeyModel::new(name, model.is_default, targets));
+        }
+        Ok(validated)
+    }
+
     fn validate_default(
         &self,
         default_provider_id: Option<ProviderId>,
@@ -848,6 +989,8 @@ fn map_repository_error(error: RepositoryError) -> CredentialServiceError {
         | RepositoryError::ProviderInUse
         | RepositoryError::ProviderBound => CredentialServiceError::InUse,
         RepositoryError::NoFieldsToUpdate => CredentialServiceError::NoFieldsToUpdate,
+        RepositoryError::ModelTargetUnbound => CredentialServiceError::ModelTargetOutsideProviders,
+        RepositoryError::Limit => CredentialServiceError::InvalidModels,
         RepositoryError::Timeout => CredentialServiceError::Busy,
         _ => CredentialServiceError::Storage,
     }

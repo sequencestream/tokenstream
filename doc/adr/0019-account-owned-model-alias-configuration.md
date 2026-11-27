@@ -1,11 +1,11 @@
 # 0019. Account-owned model aliases are inert control-plane configuration
 
-- Status: Accepted
+- Status: Superseded by [ADR 0023](./0023-credential-custom-models-over-provider-allowlists.md)
 - Date: 2026-10-05
 
-The ownership and target rules below stand. The data plane now resolves an alias after the provider
-is selected ([ADR 0020](./0020-model-alias-request-rewrite.md)); the paragraph that kept aliases out
-of the data plane is superseded by that decision.
+Account-owned aliases were removed. A credential now declares its own custom models, each mapping to
+models its providers allow ([ADR 0023](./0023-credential-custom-models-over-provider-allowlists.md)).
+The record below is kept for the reasoning it captured.
 
 ## Context
 

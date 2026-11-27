@@ -24,20 +24,25 @@ pub fn require_postgres_url(layer: &str) -> String {
 }
 
 use tokenstream::credentials::{
-    CreateAccountRequest, CreateApiKeyRequest, CredentialService, IssuedApiKey,
+    CreateAccountRequest, CreateApiKeyRequest, CredentialService, CustomModelInput, IssuedApiKey,
 };
 use tokenstream::crypto::Argon2GatewaySecretVerifier;
 use tokenstream::domain::{
     AccountId, AccountRole, AccountStatus, ApiKeyStatus, ProviderId, SecretString,
 };
-use tokenstream::persistence::{AccountRepository, ApiKeyRepository};
+use tokenstream::persistence::{
+    AccountRepository, ApiKeyRepository, NewApiKeyModel, NewProviderModel, ProviderModelRepository,
+};
 
 /// Creates the bootstrap account, which the repository adopts legacy keys into.
 pub async fn bootstrap_account<R>(
     service: &CredentialService<R, Argon2GatewaySecretVerifier>,
 ) -> Account
 where
-    R: AccountRepository + ApiKeyRepository + tokenstream::persistence::ProviderRepository,
+    R: AccountRepository
+        + ApiKeyRepository
+        + tokenstream::persistence::ProviderRepository
+        + ProviderModelRepository,
 {
     service
         .ensure_bootstrap("admin".to_owned(), SecretString::new("admin-password"))
@@ -52,7 +57,10 @@ pub async fn create_user_account<R>(
     name: &str,
 ) -> (Account, String)
 where
-    R: AccountRepository + ApiKeyRepository + tokenstream::persistence::ProviderRepository,
+    R: AccountRepository
+        + ApiKeyRepository
+        + tokenstream::persistence::ProviderRepository
+        + ProviderModelRepository,
 {
     let created = service
         .create_account(CreateAccountRequest::new(
@@ -71,24 +79,92 @@ where
     (created.account().clone(), password)
 }
 
-/// Issues a credential bound to `provider_ids` and returns it with its plaintext.
+/// The custom model every test credential carries by default, and the
+/// upstream model each of its providers allows under the same name.
+pub const TEST_MODEL: &str = "test-model";
+
+/// Allows `upstream` on `provider`, or returns the model already allowed.
+pub async fn allow_model<R>(repository: &R, provider: ProviderId, upstream: &str) -> ProviderModelId
+where
+    R: ProviderModelRepository,
+{
+    let existing = repository
+        .list_provider_models(provider)
+        .await
+        .expect("list provider models");
+    if let Some(model) = existing
+        .iter()
+        .find(|model| model.upstream_model() == upstream)
+    {
+        return model.id();
+    }
+    repository
+        .create_provider_model(NewProviderModel::new(
+            provider,
+            upstream.to_owned(),
+            CostRatio::BASELINE,
+            Utc::now(),
+        ))
+        .await
+        .expect("allow the provider model")
+        .id()
+}
+
+/// One default custom model named [`TEST_MODEL`] that targets the same-named
+/// upstream model on every provider.
+pub async fn test_models<R>(repository: &R, providers: &[ProviderId]) -> Vec<CustomModelInput>
+where
+    R: ProviderModelRepository,
+{
+    let mut targets = Vec::with_capacity(providers.len());
+    for provider in providers {
+        targets.push(allow_model(repository, *provider, TEST_MODEL).await);
+    }
+    vec![CustomModelInput::new(TEST_MODEL.to_owned(), true, targets)]
+}
+
+/// The repository form of [`test_models`], for a credential written directly.
+pub async fn stored_test_models<R>(repository: &R, providers: &[ProviderId]) -> Vec<NewApiKeyModel>
+where
+    R: ProviderModelRepository,
+{
+    let mut targets = Vec::with_capacity(providers.len());
+    for provider in providers {
+        targets.push((
+            *provider,
+            allow_model(repository, *provider, TEST_MODEL).await,
+        ));
+    }
+    vec![NewApiKeyModel::new(TEST_MODEL.to_owned(), true, targets)]
+}
+
+/// Issues a credential bound to `provider_ids`, carrying [`test_models`], and
+/// returns it with its plaintext.
 pub async fn issue_api_key<R>(
     service: &CredentialService<R, Argon2GatewaySecretVerifier>,
+    repository: &R,
     account_id: AccountId,
     provider_ids: Vec<ProviderId>,
 ) -> IssuedApiKey
 where
-    R: AccountRepository + ApiKeyRepository + tokenstream::persistence::ProviderRepository,
+    R: AccountRepository
+        + ApiKeyRepository
+        + tokenstream::persistence::ProviderRepository
+        + ProviderModelRepository,
 {
+    let models = test_models(repository, &provider_ids).await;
     service
-        .create_api_key(CreateApiKeyRequest::new(
-            account_id,
-            "test-credential".to_owned(),
-            provider_ids,
-            None,
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account_id,
+                "test-credential".to_owned(),
+                provider_ids,
+                None,
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(models),
+        )
         .await
         .expect("issue the credential")
 }
@@ -121,7 +197,8 @@ use chrono::{DateTime, Utc};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokenstream::domain::{
-    Account, ApiKeyId, GatewayKeyId, PasswordHash, ProtocolType, ProviderStatus, SecretCiphertext,
+    Account, ApiKeyId, CostRatio, GatewayKeyId, PasswordHash, ProtocolType, ProviderModelId,
+    ProviderStatus, SecretCiphertext,
 };
 use tokenstream::persistence::{NewAccount, NewApiKey, NewProvider};
 use url::Url;
@@ -182,7 +259,8 @@ where
         .expect("create the bootstrap account")
 }
 
-/// A real credential owned by `account` and bound to `provider`.
+/// A real credential owned by `account`, bound to `provider`, and carrying
+/// [`stored_test_models`].
 ///
 /// A stored request log names the credential that presented it, so a repository
 /// test that writes a row needs a credential that exists. The stored hash is
@@ -190,8 +268,9 @@ where
 /// the plaintext is never returned.
 pub async fn stored_api_key<R>(repository: &R, account: &Account, provider: ProviderId) -> ApiKeyId
 where
-    R: AccountRepository + ApiKeyRepository,
+    R: AccountRepository + ApiKeyRepository + ProviderModelRepository,
 {
+    let models = stored_test_models(repository, &[provider]).await;
     ApiKeyRepository::create(
         repository,
         NewApiKey::new(
@@ -204,7 +283,8 @@ where
             None,
             vec![provider],
             Utc::now(),
-        ),
+        )
+        .with_models(models),
     )
     .await
     .expect("create the credential")

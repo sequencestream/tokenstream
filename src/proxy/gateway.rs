@@ -14,9 +14,7 @@ use hyper::{HeaderMap, Request, Response};
 use crate::auth::GatewayAuthenticator;
 use crate::config::Config;
 use crate::crypto::{Argon2GatewaySecretVerifier, SharedCipher};
-use crate::domain::{
-    ModelAliasTable, ModelRewriteFailure, ProviderSnapshot, RequestId, TransportType,
-};
+use crate::domain::{ModelRewriteFailure, ModelTable, ProviderSnapshot, RequestId, TransportType};
 use crate::events::{EventBus, RequestLifecycle, observe_response};
 use crate::model_rewrite::{PrepareError, prepare, rewrite_text};
 use crate::persistence::Database;
@@ -36,26 +34,21 @@ pub type Exchange = (Response<DataBody>, Option<Session>);
 
 fn rewrite_error(error: PrepareError) -> GatewayError {
     match error {
-        PrepareError::Rewrite(ModelRewriteFailure::Unavailable) => {
-            GatewayError::ModelAliasUnavailable
-        }
+        PrepareError::Rewrite(ModelRewriteFailure::NotAllowed) => GatewayError::ModelNotAllowed,
+        PrepareError::Rewrite(ModelRewriteFailure::Unavailable) => GatewayError::ModelUnavailable,
         PrepareError::Rewrite(ModelRewriteFailure::Invalid) => GatewayError::InvalidModelField,
         PrepareError::Read => GatewayError::InternalError,
     }
 }
 
-fn text_map(table: &ModelAliasTable) -> Option<ClientTextMap> {
-    if table.is_empty() {
-        None
-    } else {
-        let table = table.clone();
-        Some(Arc::new(move |text| {
-            rewrite_text(&table, text).map_err(|error| match error {
-                ModelRewriteFailure::Unavailable => ProxyFailureCategory::ModelAliasUnavailable,
-                ModelRewriteFailure::Invalid => ProxyFailureCategory::InvalidModelField,
-            })
-        }))
-    }
+fn text_map(table: ModelTable) -> ClientTextMap {
+    Arc::new(move |text| {
+        rewrite_text(&table, text).map_err(|error| match error {
+            ModelRewriteFailure::NotAllowed => ProxyFailureCategory::ModelNotAllowed,
+            ModelRewriteFailure::Unavailable => ProxyFailureCategory::ModelUnavailable,
+            ModelRewriteFailure::Invalid => ProxyFailureCategory::InvalidModelField,
+        })
+    })
 }
 
 /// Drops the client's content length after a replacement changes the body size.
@@ -178,7 +171,7 @@ impl Gateway {
         // A failure before the route resolves is an HTTP request by definition:
         // a WebSocket exchange cannot exist without a resolved upgrade route.
         let transport = TransportType::Http;
-        let (snapshot, aliases) = self
+        let (snapshot, models) = self
             .authenticator
             .prepare(request.headers())
             .await
@@ -194,12 +187,12 @@ impl Gateway {
         let query = request.uri().query().map(str::to_owned);
 
         if transport == TransportType::Http {
-            // Rewrite before admission so a model the selected provider cannot
-            // accept does not consume a rate slot, and before any upstream
-            // connection. An empty alias table does not read the body.
+            // Rewrite before admission so a model the credential or the selected
+            // provider cannot accept does not consume a rate slot, and before any
+            // upstream connection. An empty body is not read.
             let (mut parts, body) = request.into_parts();
             let rewritten =
-                tokio::time::timeout(self.settings.idle_timeout, prepare(&aliases, body))
+                tokio::time::timeout(self.settings.idle_timeout, prepare(&models, body))
                     .await
                     .map_err(|_| {
                         PreparationFailure::Failed(GatewayError::UpstreamTimeout, transport)
@@ -271,7 +264,7 @@ impl Gateway {
                 query.as_deref(),
                 peer,
                 &mut request,
-                text_map(&aliases),
+                Some(text_map(models)),
             )
             .await
         {

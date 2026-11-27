@@ -235,14 +235,17 @@ async fn deploy_isolated_gateway() -> IsolatedDeployment {
         .await
         .expect("create provider");
     let issued = accounts
-        .create_api_key(CreateApiKeyRequest::new(
-            account.id(),
-            "caller".to_owned(),
-            vec![provider.id()],
-            Some(provider.id()),
-            None,
-            ApiKeyStatus::Enabled,
-        ))
+        .create_api_key(
+            CreateApiKeyRequest::new(
+                account.id(),
+                "caller".to_owned(),
+                vec![provider.id()],
+                Some(provider.id()),
+                None,
+                ApiKeyStatus::Enabled,
+            )
+            .with_models(support::test_models(&sqlite, &[provider.id()]).await),
+        )
         .await
         .expect("issue credential");
 
@@ -323,7 +326,7 @@ async fn deploy_isolated_gateway() -> IsolatedDeployment {
 
 async fn post_responses(address: SocketAddr, credential: &str) -> (StatusCode, String) {
     let mut stream = TcpStream::connect(address).await.expect("connect gateway");
-    let body = r#"{"model":"opaque-to-the-gateway"}"#;
+    let body = r#"{"model":"test-model"}"#;
     stream
         .write_all(
             format!(
