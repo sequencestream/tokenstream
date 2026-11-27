@@ -1881,3 +1881,377 @@ async fn a_model_alias_reference_blocks_deletion_and_names_itself_in_the_conflic
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn credential_debug_changes_admission_without_rerouting_or_persisting() {
+    let (api, _, _directory) = api(Duration::from_secs(60)).await;
+    let (cookie, csrf) = sign_in(&api).await;
+    let (status, _, accounts) = send(
+        &api,
+        request(
+            Method::GET,
+            "/admin/api/accounts?limit=100",
+            Value::Null,
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let admin_id = accounts["items"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|account| account["name"] == "admin")
+        .expect("bootstrap account")["id"]
+        .as_i64()
+        .expect("account id");
+
+    let mut provider_ids = Vec::new();
+    for (name, secret) in [
+        ("primary", "upstream-secret-primary"),
+        ("standby", "upstream-secret-standby"),
+    ] {
+        let (status, _, created) = send(
+            &api,
+            request(
+                Method::POST,
+                "/admin/api/providers",
+                json!({
+                    "name": name,
+                    "protocol_type": "openai",
+                    "endpoint": "https://api.example.com/base",
+                    "upstream_api_key": secret,
+                    "status": "enabled"
+                }),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["health"], "healthy");
+        provider_ids.push(created["id"].as_i64().expect("provider id"));
+    }
+    let primary = provider_ids[0];
+    let standby = provider_ids[1];
+    let (status, _, issued) = send(
+        &api,
+        request(
+            Method::POST,
+            "/admin/api/api-keys",
+            json!({
+                "account_id": admin_id,
+                "name": "debug",
+                "provider_ids": [primary, standby],
+                "default_provider_id": primary,
+                "status": "enabled"
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let key_id = issued["api_key"]["id"].as_i64().expect("credential id");
+    let path = format!("/admin/api/api-keys/{key_id}:debug");
+
+    let (_user_id, user_password) = create_user(&api, &cookie, &csrf, "debugger").await;
+    let (user_cookie, user_csrf) = sign_in_as(&api, "debugger", &user_password).await;
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "conditions": [
+                    {"provider_id": primary, "condition": "normal"},
+                    {"provider_id": standby, "condition": "normal"}
+                ]
+            }),
+            Some(&user_cookie),
+            Some(&user_csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, headers, preview) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "conditions": [
+                    {"provider_id": primary, "condition": "normal"},
+                    {"provider_id": standby, "condition": "unreachable"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        headers.get(CACHE_CONTROL).expect("cache policy"),
+        "no-store"
+    );
+    assert_eq!(preview["strategy"], "forward");
+    assert_eq!(preview["decision"], "admit");
+    assert_eq!(preview["selected_provider_id"], primary);
+    assert_eq!(preview["attempted_provider_ids"], json!([primary]));
+    assert_eq!(preview["message"], Value::Null);
+    assert_eq!(preview["persisted"], false);
+    assert_eq!(preview["contacted_upstream"], false);
+    assert_eq!(preview["rerouted"], false);
+    assert_eq!(preview["would_contact_upstream"], true);
+    let rendered = preview.to_string();
+    assert!(!rendered.contains("upstream-secret"));
+    assert!(!rendered.contains("api_key_secret"));
+
+    let (status, _, failed) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "message": "hello",
+                "conditions": [
+                    {"provider_id": primary, "condition": "network_error"},
+                    {"provider_id": standby, "condition": "normal"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["strategy"], "fail_closed_transport");
+    assert_eq!(failed["code"], "upstream_connect_failed");
+    assert_eq!(failed["http_status"], 502);
+    assert_eq!(failed["selected_provider_id"], primary);
+    assert_eq!(failed["attempted_provider_ids"], json!([primary]));
+    assert_eq!(failed["message"], "hello");
+    assert_eq!(failed["reply"], Value::Null);
+    assert_eq!(failed["upstream_error"], Value::Null);
+    assert_eq!(failed["rerouted"], false);
+    assert_eq!(failed["contacted_upstream"], false);
+
+    let (status, _, refused) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "conditions": [
+                    {"provider_id": primary, "condition": "unreachable"},
+                    {"provider_id": standby, "condition": "normal"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["strategy"], "refuse_new_work");
+    assert_eq!(refused["code"], "provider_unhealthy");
+    assert_eq!(refused["http_status"], 503);
+    assert_eq!(refused["selected_provider_id"], primary);
+    assert_eq!(refused["attempted_provider_ids"], json!([]));
+    assert_eq!(refused["would_contact_upstream"], false);
+    assert_eq!(refused["rerouted"], false);
+    let (status, _, blocked) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "message": "hello",
+                "history": [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}],
+                "conditions": [
+                    {"provider_id": primary, "condition": "unreachable"},
+                    {"provider_id": standby, "condition": "normal"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["strategy"], "refuse_new_work");
+    assert_eq!(blocked["reply"], Value::Null);
+    assert_eq!(blocked["contacted_upstream"], false);
+    assert!(!blocked.to_string().contains("upstream-secret"));
+
+    let (status, _, stored) = send(
+        &api,
+        request(
+            Method::GET,
+            &format!("/admin/api/providers/{primary}"),
+            Value::Null,
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["health"], "healthy");
+    assert_eq!(stored["status"], "enabled");
+
+    let (status, _, maintenance) = send(
+        &api,
+        request(
+            Method::PUT,
+            &format!("/admin/api/providers/{primary}/maintenance"),
+            Value::Null,
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(maintenance["health"], "maintenance");
+    let (status, _, held) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "conditions": [
+                    {"provider_id": primary, "condition": "normal"},
+                    {"provider_id": standby, "condition": "normal"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert_eq!(held["strategy"], "refuse_new_work");
+    assert_eq!(held["code"], "provider_unhealthy");
+
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::DELETE,
+            &format!("/admin/api/providers/{primary}/maintenance"),
+            Value::Null,
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, restored) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "provider_id": standby,
+                "conditions": [
+                    {"provider_id": primary, "condition": "unreachable"},
+                    {"provider_id": standby, "condition": "normal"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["strategy"], "forward");
+    assert_eq!(restored["selected_provider_id"], standby);
+    assert_eq!(restored["attempted_provider_ids"], json!([standby]));
+
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::PATCH,
+            &format!("/admin/api/providers/{primary}"),
+            json!({"status": "disabled"}),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, disabled) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "provider_id": primary,
+                "conditions": [
+                    {"provider_id": primary, "condition": "unreachable"}
+                ]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["strategy"], "refuse_disabled");
+    assert_eq!(disabled["code"], "provider_disabled");
+    assert_eq!(disabled["http_status"], 403);
+    assert_eq!(disabled["selected_provider_id"], primary);
+    assert_eq!(disabled["rerouted"], false);
+
+    let (status, _, _) = send(
+        &api,
+        request(Method::GET, &path, Value::Null, Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "message": "",
+                "conditions": [{"provider_id": standby, "condition": "normal"}]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "conditions": [{"provider_id": 9_999_999, "condition": "normal"}]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &api,
+        request(
+            Method::POST,
+            &path,
+            json!({
+                "unexpected": true,
+                "conditions": [{"provider_id": standby, "condition": "normal"}]
+            }),
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

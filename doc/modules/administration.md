@@ -24,6 +24,8 @@ Lists use increasing-ID cursors ([ADR 0010](../adr/0010-dual-storage-and-cursor-
 
 The page presents five views: credentials, providers, accounts, request logs, and settings. A sixth view, docs, presents the data-plane integration reference and is described under [The docs view](#the-docs-view).
 
+From a credential row, the operator can open a debug dialog, mark a temporary condition on each bound provider, and send messages. A message goes to the provider the credential's routing selects; no model is named. The dialog shows three kinds of message together: the operator's text, the model's text when a provider returned some, and a debug note for the route or the failure. Changing a condition changes the next message and leaves earlier messages as they were. The dialog does not write provider health. It contacts an upstream only for one admitted completion, and it does not reveal a credential secret.
+
 Public paths and bodies are in the [architecture document](../architecture.md). Provider writes follow the [providers design](./providers.md), and alias writes follow the [model-alias design](./model-aliases.md). The page's visual language is specified under [Page presentation](#page-presentation); new operator surfaces follow that language rather than inventing a second look.
 
 ## Core flows
@@ -105,6 +107,7 @@ A plaintext development origin drops only the secure cookie attribute. HTTP-only
 - Disabling an account stops its new data-plane traffic immediately; already admitted streams keep running.
 - A credential's plaintext is returned exactly once, at creation and at rotation, to whichever account owns it.
 - An issued credential is edited in place through the same owner-checked path as its creation, and an edit neither returns a plaintext nor changes the key identifier or the secret.
+- A credential debug check does not persist its conditions and does not reveal a credential secret. It contacts an upstream only for one admitted completion to the selected provider.
 - Control-plane hashing and database work use the reserved control-plane budgets so a burst of sign-ins or rotations cannot consume data-plane verification capacity ([ADR 0006](../adr/0006-fail-closed-resource-bounds.md)).
 - Hashed page assets may cache long-lived. The entry document does not, so a replaced binary is picked up on the next navigation.
 - The docs view is static and role-independent. It reaches no administration endpoint, and the examples it shows never carry a real credential.

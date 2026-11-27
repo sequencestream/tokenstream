@@ -20,6 +20,8 @@ A credential is created, edited, and rotated by the account that owns it, or by 
 
 The three admission bounds are submitted as one group: an edit either names all of them or names none, which keeps "tighten the concurrency limit" from being ambiguous about what happened to the rate and connection limits. Replacing the provider set is likewise a whole-set operation whose new order is the credential's preference order.
 
+An operator may ask how one new request for a credential would be admitted if a bound provider were normal, suffering a network error, or unreachable. The answer is computed from the stored credential, account, and providers, plus those temporary conditions. The conditions are not saved and are not written into provider health. An unavailable provider refuses new work or fails that one attempt; the check is not moved to another provider the credential also allows. When the decision is to forward, that one message is sent to the selected provider without naming a model, and the provider's text or error comes back. This verifies the credential's routing and the provider's stored upstream credential. A refusal or a simulated failure is not sent upstream.
+
 **Disable** and **expiry** are distinct. Disabling is an operator action that can be lifted; expiry is a time bound the issuer set in advance. Both fail new authentication. Neither is retroactive: an admitted stream or connection keeps the snapshot it holds ([ADR 0004](../adr/0004-request-local-immutable-snapshots.md)).
 
 **Disabling an account** fails all of its credentials at once, without touching any of them. That is the intended way to stop a person's traffic, and it is why the account is a real principal rather than a label on a key.

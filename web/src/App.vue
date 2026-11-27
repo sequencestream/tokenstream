@@ -1,7 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 
-import { AdminApi, type ProviderHealthWrite, type ProviderStatus, type ProtocolType } from './api/client.ts'
+import {
+  AdminApi,
+  type ApiKey,
+  type CredentialDebugDecision,
+  type ProviderHealthWrite,
+  type ProviderStatus,
+  type ProtocolType,
+  type SimulatedCondition,
+} from './api/client.ts'
 import { emptyAccountPage, loadAccounts, type AccountPage } from './accounts/list.ts'
 import { ENDPOINTS, PROTOCOL_LABELS, TROUBLESHOOTING, curlExamples, type TroubleshootingId } from './docs/endpoints.ts'
 import { locale, setLocale, settingLabel, t, type MessagePath, type MessageVars } from './locale/state.ts'
@@ -14,6 +22,7 @@ import {
   toggleProvider as toggleBoundProvider,
   type CredentialEditDraft,
 } from './keys/edit.ts'
+import { chatHistory, debugRequest, isSimulatedCondition, recordTurn, replyPath, type DebugTurn } from './keys/debug.ts'
 import { emptyApiKeyPage, loadApiKeys, type ApiKeyPage } from './keys/list.ts'
 import { boundDraft, boundSummary, emptyBoundDrafts, readBounds, type BoundDrafts } from './limits/bounds.ts'
 import { emptyLogFilters, logFiltersChanged, type LogFilterValues } from './logs/filters.ts'
@@ -114,6 +123,17 @@ const keyForm = reactive({
 })
 const credentialDialog = ref<HTMLDialogElement | null>(null)
 const issuingCredential = ref(false)
+const debugDialog = ref<HTMLDialogElement | null>(null)
+const debugMessageInput = ref<HTMLInputElement | null>(null)
+const debugKey = ref<ApiKey | null>(null)
+const debugSelection = ref<number | null>(null)
+const debugConditions = ref<Record<number, SimulatedCondition>>({})
+const debugTurns = ref<DebugTurn[]>([])
+const debugPreview = ref<CredentialDebugDecision | null>(null)
+const debugMessage = ref('')
+const debugError = ref<PageCopy | null>(null)
+const debugBusy = ref(false)
+let debugEpoch = 0
 
 // The credential row the page is editing, and its draft. The draft is separate
 // from the list so abandoning an edit leaves the listed credential untouched.
@@ -159,15 +179,7 @@ async function runAction(action: () => Promise<void>) {
     await action()
   } catch (error) {
     errorMessage.value = failureCopy(session.handleFailure(error))
-    if (!session.signedIn.value) {
-      providerPage.value = { ...emptyProviderPage }
-      logPage.value = { items: [], cursor: null, exhausted: true }
-      keyPage.value = { ...emptyApiKeyPage }
-      accountPage.value = { ...emptyAccountPage }
-      cancelCreate()
-      closeCredentialDialog()
-      dismissSecret()
-    }
+    if (!session.signedIn.value) resetWorkspace()
   } finally {
     busy.value = false
   }
@@ -214,14 +226,7 @@ async function signIn() {
 async function signOut() {
   await runAction(async () => {
     await session.signOut()
-    providerPage.value = { ...emptyProviderPage }
-    logPage.value = { items: [], cursor: null, exhausted: true }
-    keyPage.value = { ...emptyApiKeyPage }
-    accountPage.value = { ...emptyAccountPage }
-    cancelCreate()
-    cancelKeyEdit()
-    closeCredentialDialog()
-    dismissSecret()
+    resetWorkspace()
     activeView.value = 'keys'
   })
 }
@@ -233,8 +238,24 @@ watch(ownAccountId, (id) => {
 
 /** Closes the issue dialog when the operator leaves the credential list. */
 watch(activeView, (view) => {
-  if (view !== 'keys') closeCredentialDialog()
+  if (view !== 'keys') {
+    closeCredentialDialog()
+    closeDebugDialog()
+  }
 })
+
+/** Drops every loaded view when the session ends, including an open debug dialog. */
+function resetWorkspace() {
+  providerPage.value = { ...emptyProviderPage }
+  logPage.value = { items: [], cursor: null, exhausted: true }
+  keyPage.value = { ...emptyApiKeyPage }
+  accountPage.value = { ...emptyAccountPage }
+  cancelCreate()
+  cancelKeyEdit()
+  closeCredentialDialog()
+  closeDebugDialog()
+  dismissSecret()
+}
 
 async function loadMoreProviders() {
   await runAction(async () => {
@@ -482,6 +503,178 @@ function cancelIssue() {
   if (busy.value) return
   errorMessage.value = null
   closeCredentialDialog()
+}
+
+/** Opens the debug dialog for one stored credential. The draft of an edit is not used. */
+async function openDebug(key: ApiKey) {
+  const dialog = debugDialog.value
+  if (!dialog || dialog.open) return
+  debugEpoch += 1
+  debugKey.value = key
+  debugSelection.value = null
+  debugConditions.value = Object.fromEntries(key.provider_ids.map((id) => [id, 'normal' as const]))
+  debugTurns.value = []
+  debugPreview.value = null
+  debugMessage.value = ''
+  debugError.value = null
+  dialog.showModal()
+  await nextTick()
+  debugMessageInput.value?.focus()
+  await refreshDebugPreview()
+}
+
+/** Closes the debug dialog. A dialog that is already closed stays closed. */
+function closeDebugDialog() {
+  debugEpoch += 1
+  debugDialog.value?.close()
+}
+
+/** Drops the check when the dialog finishes closing, including Escape. */
+function onDebugDialogClose() {
+  debugEpoch += 1
+  debugKey.value = null
+  debugPreview.value = null
+  debugTurns.value = []
+  debugError.value = null
+  debugMessage.value = ''
+  debugBusy.value = false
+}
+
+function setDebugSelection(providerId: number | null) {
+  if (debugSelection.value === providerId) return
+  debugSelection.value = providerId
+  debugEpoch += 1
+  void refreshDebugPreview()
+}
+
+function setDebugCondition(providerId: number, value: string) {
+  if (!isSimulatedCondition(value) || debugConditions.value[providerId] === value) return
+  debugConditions.value = { ...debugConditions.value, [providerId]: value }
+  debugEpoch += 1
+  void refreshDebugPreview()
+}
+
+function debugReplyVars(decision: CredentialDebugDecision): MessageVars {
+  const providerId = decision.selected_provider_id
+  return {
+    provider: providerId === null ? t('debug.noProvider') : providerName(providerId),
+    code: decision.code ?? '',
+    status: decision.http_status ?? '',
+  }
+}
+
+function turnProvider(turn: DebugTurn): string {
+  const providerId = turn.decision.selected_provider_id
+  return providerId === null ? t('debug.noProvider') : providerName(providerId)
+}
+
+function conditionLabel(condition: SimulatedCondition): string {
+  if (condition === 'network_error') return t('debug.condition.networkError')
+  if (condition === 'unreachable') return t('debug.condition.unreachable')
+  return t('debug.condition.normal')
+}
+
+function conditionLine(turn: DebugTurn): string {
+  if (turn.conditions.length === 0) return t('debug.forward.none')
+  return turn.conditions.map((item) => `${providerName(item.provider_id)} ${conditionLabel(item.condition)}`).join(', ')
+}
+
+function failureText(code: string | null): string {
+  if (code === 'connect_failed') return t('debug.failure.connect')
+  if (code === 'timed_out') return t('debug.failure.timeout')
+  if (code === 'credential_unreadable') return t('debug.failure.credential')
+  if (code === 'empty_reply') return t('debug.failure.empty')
+  if (code === 'response_unreadable' || code === 'response_too_large') return t('debug.failure.unreadable')
+  if (code === 'target_invalid' || code === 'request_invalid') return t('debug.failure.target')
+  return code ?? ''
+}
+
+function debugNote(turn: DebugTurn): string {
+  const vars = {
+    ...debugReplyVars(turn.decision),
+    error: failureText(turn.decision.upstream_error),
+    status: String(turn.decision.upstream_status ?? turn.decision.http_status ?? ''),
+  }
+  if (turn.decision.strategy !== 'forward') return t(replyPath(turn.decision.strategy), vars)
+  if (turn.reply) return t('debug.outcome.returned', vars)
+  if (turn.decision.upstream_status !== null) return t('debug.outcome.upstreamError', vars)
+  return t('debug.outcome.connectFailed', vars)
+}
+
+function debugFacts(turn: DebugTurn): string {
+  const status = turn.decision.upstream_status ?? turn.decision.http_status
+  return [
+    turnProvider(turn),
+    turn.decision.strategy,
+    turn.decision.code ?? t('debug.forward.none'),
+    status === null ? t('debug.forward.none') : `HTTP ${status}`,
+    conditionLine(turn),
+  ].join(' · ')
+}
+
+function explainDebugFailure(error: unknown): PageCopy {
+  const failure = session.handleFailure(error)
+  if (!session.signedIn.value) {
+    resetWorkspace()
+    errorMessage.value = failureCopy(failure)
+  }
+  return failureCopy(failure)
+}
+
+/** Reads the decision for the conditions currently on screen, without recording a message. */
+async function refreshDebugPreview() {
+  const key = debugKey.value
+  if (!key) return
+  const epoch = debugEpoch
+  try {
+    const decision = await api.debugCredential(
+      key.id,
+      debugRequest(key.provider_ids, debugConditions.value, debugSelection.value, null, []),
+    )
+    if (epoch !== debugEpoch || debugKey.value?.id !== key.id) return
+    debugPreview.value = decision
+    debugError.value = null
+  } catch (error) {
+    if (epoch !== debugEpoch) return
+    debugPreview.value = null
+    debugError.value = explainDebugFailure(error)
+  }
+}
+
+/** Records one chat turn under the conditions in force now. Earlier turns stay as sent. */
+async function sendDebugMessage() {
+  const key = debugKey.value
+  const message = debugMessage.value
+  if (!key || message.trim() === '' || debugBusy.value) return
+  debugBusy.value = true
+  const epoch = debugEpoch
+  const request = debugRequest(
+    key.provider_ids,
+    debugConditions.value,
+    debugSelection.value,
+    message,
+    chatHistory(debugTurns.value),
+  )
+  try {
+    const decision = await api.debugCredential(key.id, request)
+    if (debugKey.value?.id !== key.id) return
+    debugTurns.value = recordTurn(
+      debugTurns.value,
+      decision.message ?? message,
+      decision.reply,
+      decision,
+      request.conditions,
+    )
+    debugMessage.value = ''
+    if (epoch === debugEpoch) {
+      debugPreview.value = decision
+      debugError.value = null
+    }
+  } catch (error) {
+    if (debugKey.value?.id === key.id) debugError.value = explainDebugFailure(error)
+  } finally {
+    debugBusy.value = false
+  }
 }
 
 async function issueKey() {
@@ -971,6 +1164,95 @@ onMounted(restoreSession)
           </form>
         </dialog>
 
+        <dialog
+          ref="debugDialog"
+          class="modal debug-modal"
+          aria-labelledby="credential-debug-title"
+          @close="onDebugDialogClose"
+        >
+          <div class="section-title">
+            <h2 id="credential-debug-title">{{ t('debug.title', { name: debugKey?.name ?? '' }) }}</h2>
+            <span class="section-note">{{ t('debug.note') }}</span>
+          </div>
+          <p v-if="debugError" class="alert error" role="alert">{{ show(debugError) }}</p>
+          <fieldset class="debug-providers">
+            <legend>{{ t('debug.providers') }}</legend>
+            <label class="debug-row debug-row-choice">
+              <input
+                type="radio"
+                name="debug-target"
+                :checked="debugSelection === null"
+                @change="setDebugSelection(null)"
+              />
+              <span>{{ t('debug.addressDefault') }}</span>
+            </label>
+            <div v-for="id in debugKey?.provider_ids ?? []" :key="id" class="debug-row">
+              <label class="debug-address">
+                <input
+                  type="radio"
+                  name="debug-target"
+                  :checked="debugSelection === id"
+                  @change="setDebugSelection(id)"
+                />
+                <span class="debug-provider-name">{{ providerName(id) }}</span>
+              </label>
+              <span v-if="providerById.get(id)" class="section-note debug-stored">
+                {{ statusLabel(providerById.get(id)!.status) }}
+                ·
+                {{ healthLabel(providerById.get(id)!.health) }}
+              </span>
+              <span v-else class="section-note debug-stored"></span>
+              <select
+                :value="debugConditions[id] ?? 'normal'"
+                :aria-label="t('debug.conditionFor', { name: providerName(id) })"
+                @change="setDebugCondition(id, ($event.target as HTMLSelectElement).value)"
+              >
+                <option value="normal">{{ t('debug.condition.normal') }}</option>
+                <option value="network_error">{{ t('debug.condition.networkError') }}</option>
+                <option value="unreachable">{{ t('debug.condition.unreachable') }}</option>
+              </select>
+            </div>
+            <p v-if="(debugKey?.provider_ids.length ?? 0) === 0" class="section-note">{{ t('credential.noProviders') }}</p>
+          </fieldset>
+          <p class="section-note">{{ t('debug.noReroute') }}</p>
+          <p v-if="debugPreview" class="debug-strategy" aria-live="polite">
+            {{ t(replyPath(debugPreview.strategy), debugReplyVars(debugPreview)) }}
+          </p>
+          <p v-else-if="!debugError" class="section-note">{{ t('debug.checking') }}</p>
+          <div class="debug-log" role="log" :aria-label="t('debug.chat')">
+            <p v-if="debugTurns.length === 0" class="section-note">{{ t('debug.emptyChat') }}</p>
+            <div v-for="(turn, index) in debugTurns" :key="index" class="debug-exchange">
+              <article class="debug-msg user">
+                <p class="debug-who">{{ t('debug.you') }}</p>
+                <p class="debug-body">{{ turn.message }}</p>
+              </article>
+              <article v-if="turn.reply" class="debug-msg model">
+                <p class="debug-who">{{ turnProvider(turn) }}</p>
+                <p class="debug-body">{{ turn.reply }}</p>
+              </article>
+              <article class="debug-msg note">
+                <p class="debug-who">{{ t('debug.kind.debug') }}</p>
+                <p class="debug-body">{{ debugNote(turn) }}</p>
+                <p class="debug-facts">{{ debugFacts(turn) }}</p>
+              </article>
+            </div>
+          </div>
+          <p class="section-note">{{ t('debug.history') }}</p>
+          <form class="debug-compose" @submit.prevent="sendDebugMessage">
+            <input
+              ref="debugMessageInput"
+              v-model="debugMessage"
+              type="text"
+              maxlength="4000"
+              autocomplete="off"
+              :placeholder="t('debug.placeholder')"
+              :aria-label="t('debug.placeholder')"
+            />
+            <button class="button primary" :disabled="debugBusy || debugMessage.trim() === ''">{{ t('debug.send') }}</button>
+            <button class="button ghost" type="button" @click="closeDebugDialog">{{ t('action.cancel') }}</button>
+          </form>
+        </dialog>
+
         <section class="card table-card" :aria-label="t('credential.tableLabel')">
           <div class="table-wrap">
             <table>
@@ -1090,6 +1372,7 @@ onMounted(restoreSession)
                     <td>{{ formatDate(key.created_at) }}</td>
                     <td class="row-actions">
                       <div class="actions">
+                        <button class="button ghost" type="button" @click="openDebug(key)">{{ t('action.debug') }}</button>
                         <button class="button ghost" @click="beginKeyEdit(key)">{{ t('action.edit') }}</button>
                         <button class="button ghost" :disabled="busy" @click="rotateKey(key.id, key.name)">{{ t('action.rotate') }}</button>
                         <button class="button danger" :disabled="busy" @click="deleteKey(key.id, key.name)">{{ t('action.delete') }}</button>
@@ -1783,7 +2066,85 @@ input:focus, select:focus {
   border-radius: var(--radius-md);
   box-shadow: none;
 }
+.debug-modal { width: min(880px, calc(100vw - 48px)); }
 .modal::backdrop { background: rgba(26, 33, 29, .32); }
+.debug-providers {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+}
+.debug-providers legend { padding: 0 var(--space-1); color: var(--color-muted); font-size: var(--font-size-meta); }
+.debug-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(8rem, 11rem);
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+}
+.debug-row-choice { grid-template-columns: minmax(0, 1fr); }
+.debug-address, .debug-row-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+  color: var(--color-ink);
+  font-size: var(--font-size-ui);
+  font-weight: var(--font-weight-medium);
+}
+.debug-row input[type="radio"] {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  min-height: 14px;
+  flex: 0 0 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--color-accent);
+  box-shadow: none;
+}
+.debug-provider-name, .debug-stored { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.debug-row select { width: 100%; min-width: 0; margin: 0; }
+.debug-strategy { margin: 0 0 var(--space-2); }
+.debug-log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-control-fill);
+}
+.debug-exchange { display: flex; flex-direction: column; gap: var(--space-2); }
+.debug-exchange + .debug-exchange { padding-top: var(--space-2); border-top: 1px solid var(--color-line); }
+.debug-msg { max-width: 78%; padding: var(--space-2); border: 1px solid var(--color-line); border-radius: var(--radius-md); background: var(--color-paper); }
+.debug-msg.user { align-self: flex-end; }
+.debug-msg.model { align-self: flex-start; }
+.debug-msg.note {
+  align-self: stretch;
+  max-width: none;
+  color: var(--color-muted);
+  background: transparent;
+  border-style: dashed;
+}
+.debug-who {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-semibold);
+}
+.debug-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.debug-facts { margin: var(--space-1) 0 0; font-family: var(--font-mono); font-size: var(--font-size-meta); overflow-wrap: anywhere; }
+.debug-compose { display: flex; gap: var(--space-2); }
+.debug-compose input { min-width: 0; }
+.debug-compose input:first-child { flex: 0 0 11rem; }
+.debug-compose input:nth-child(2) { flex: 1; }
 .modal .section-title, .modal .alert { margin-bottom: 0; }
 .section-title {
   display: flex;

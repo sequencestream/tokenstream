@@ -44,6 +44,9 @@
     - Disablement and expiry — Reject new authentication for disabled or expired credentials.
     - Restricted deletion — Delete credentials only when no request log references them.
     - Provider bindings — Maintain an ordered allowed-provider set and an optional default per credential.
+    - Credential debug — Open a dialog on each credential, mark a bound provider as normal, network error, or unreachable, and send messages. An admitted message is forwarded once to the provider the credential selects, without naming a model, and the model's text is shown beside the operator's text. Routing and failures appear as debug notes.
+    - Simulated conditions — Keep those marks in the dialog only. They are not saved and do not change stored health.
+    - No reroute — An unreachable or failing provider refuses new work or fails that one attempt. Another bound provider is not chosen. Earlier messages keep the decision they recorded.
 - Model aliases — Use account-owned names for provider-specific upstream models.
   - Alias configuration — Manage aliases through owner-checked control-plane APIs.
     - Alias lifecycle — Create, list, inspect, update, and delete aliases for the authorized account.

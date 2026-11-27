@@ -257,8 +257,28 @@ Account creation returns a generated password only when the request supplied non
 | `PATCH /admin/api/api-keys/{id}` | Change name, bindings, default provider, expiration, status, or admission bounds |
 | `DELETE /admin/api/api-keys/{id}` | Delete an unreferenced credential; otherwise return `409` |
 | `POST /admin/api/api-keys/{id}:rotate` | Replace the secret and return the new credential once |
+| `POST /admin/api/api-keys/{id}:debug` | Evaluate one simulated admission for that credential |
 
 A regular user reaches only its own credentials and may name only its own account. An administrator reaches every credential and may disable any of them. Neither can observe a plaintext that was already issued.
+
+A debug check reads the credential, its account, and the bound providers, then applies conditions supplied only for that check. Each condition is `normal`, `network_error`, or `unreachable`. `normal` follows the stored status and health. `unreachable` refuses new work before any upstream contact. `network_error` is a single failed connect, with no retry and no connection. A condition is not written back to the provider. The check never selects a different bound provider when the chosen one is unavailable, and it never returns a credential secret. An optional `provider_id` selects the way a request header would; when it is absent, the credential's default is used, or else its first binding. An optional `message` of at most 4000 Unicode scalar values is the operator's turn. An optional `history` goes with that message and holds earlier user and assistant turns only. When the decision is to forward and a message is present, the control plane makes one non-streaming completion call to the selected provider and returns the model's text in `reply`. That call names no model: the gateway does not invent one, so the provider applies its own default or answers that a model is required, and either answer shows whether the provider accepted the stored upstream credential. A refusal or a simulated network error does not open a connection. The call is not retried. `upstream_status` and `upstream_error` describe that one call; `upstream_error` is safe to show and does not contain a credential. The credential's owner and an administrator may run the check. A check on another account's credential is forbidden.
+
+```json
+{
+  "provider_id": 1,
+  "message": "hello",
+  "history": [
+    { "role": "user", "content": "earlier" },
+    { "role": "assistant", "content": "reply" }
+  ],
+  "conditions": [
+    { "provider_id": 1, "condition": "unreachable" },
+    { "provider_id": 2, "condition": "normal" }
+  ]
+}
+```
+
+The response names the selected provider, the decision (`admit` or `refuse`), the data-plane code and status when the gateway itself would answer, and the strategy (`forward`, `refuse_new_work`, `fail_closed_transport`, `refuse_disabled`, `refuse_credential`, or `refuse_selection`). It also names the providers a real attempt would contact. `rerouted` and `persisted` are false. `would_contact_upstream` is true only when a real request would open one connection to the selected provider. `contacted_upstream` is true only when that completion call received a response status. `reply` is the model text from that call, or null when no text was returned.
 
 Create request:
 

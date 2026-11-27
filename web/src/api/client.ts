@@ -20,6 +20,14 @@ export type TransportType = 'http' | 'websocket'
 export type AccountRole = 'admin' | 'user'
 export type AccountStatus = 'enabled' | 'disabled'
 export type ApiKeyStatus = 'enabled' | 'disabled'
+export type SimulatedCondition = 'normal' | 'network_error' | 'unreachable'
+export type CredentialDebugStrategy =
+  | 'forward'
+  | 'refuse_new_work'
+  | 'fail_closed_transport'
+  | 'refuse_disabled'
+  | 'refuse_credential'
+  | 'refuse_selection'
 
 /** A person or principal that owns data-plane credentials. */
 export interface Account {
@@ -181,6 +189,32 @@ export interface SettingsPage {
 }
 
 export type SettingsPatch = Record<string, string>
+
+/** One simulated admission check. History is sent only with a message. */
+export interface CredentialDebugRequest {
+  conditions: { provider_id: number; condition: SimulatedCondition }[]
+  provider_id?: number
+  message?: string
+  history?: { role: 'user' | 'assistant'; content: string }[]
+}
+
+/** The admission decision for one debug check, plus the model's text when one call was made. */
+export interface CredentialDebugDecision {
+  selected_provider_id: number | null
+  decision: 'admit' | 'refuse'
+  code: string | null
+  strategy: CredentialDebugStrategy
+  http_status: number | null
+  rerouted: boolean
+  contacted_upstream: boolean
+  would_contact_upstream: boolean
+  attempted_provider_ids: number[]
+  persisted: boolean
+  message: string | null
+  reply: string | null
+  upstream_status: number | null
+  upstream_error: string | null
+}
 
 /** Signals that the session ended, so the page returns to its sign-in view. */
 export class SessionExpiredError extends Error {
@@ -359,6 +393,17 @@ export class AdminApi {
   /** Deletes a credential. */
   deleteApiKey(id: number): Promise<void> {
     return this.#request<void>(`${API_KEYS_PATH}/${id}`, { method: 'DELETE' })
+  }
+
+  /**
+   * Asks how this credential would admit one new request under temporary
+   * provider conditions. The conditions are not saved.
+   */
+  debugCredential(id: number, body: CredentialDebugRequest): Promise<CredentialDebugDecision> {
+    return this.#request<CredentialDebugDecision>(`${API_KEYS_PATH}/${id}:debug`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
   }
 
   /** Reads the process settings table. Secret values are omitted. */

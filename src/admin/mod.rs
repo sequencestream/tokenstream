@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::ControlPlaneService;
 use crate::admin::assets::{AdminAssets, PAGE_CONTENT_SECURITY_POLICY};
 use crate::config::Config;
+use crate::credential_debug::{self, DebugProvider, DebugQuery, DebugSubject, SimulatedCondition};
 use crate::credentials::{
     CreateAccountRequest, CreateApiKeyRequest, CredentialService, CredentialServiceError,
     UpdateAccountRequest, UpdateApiKeyRequest,
@@ -26,6 +27,7 @@ use crate::credentials::{
 use crate::crypto::{
     Argon2GatewaySecretVerifier, GatewaySecretVerifier, SecretCipher, SharedCipher,
 };
+use crate::debug_chat::{self, ChatRole, ChatTurn};
 use crate::model_aliases::{
     CreateModelAliasRequest, ModelAliasService, ModelAliasServiceError, ModelAliasTargetInput,
     UpdateModelAliasRequest,
@@ -41,9 +43,9 @@ use crate::domain::{
     validate_provider_probe,
 };
 use crate::persistence::{
-    AccountListRequest, AccountRepository, ApiKeyListRequest, Database, ModelAliasListRequest,
-    ModelAliasRepository, ProviderListRequest, ProviderRepository, RepositoryError,
-    RequestLogQuery, RequestLogRepository,
+    AccountListRequest, AccountRepository, ApiKeyListRequest, Database, MAX_API_KEY_PROVIDERS,
+    ModelAliasListRequest, ModelAliasRepository, ProviderListRequest, ProviderRepository,
+    RepositoryError, RequestLogQuery, RequestLogRepository,
 };
 use crate::providers::{
     CreateProviderRequest, ProviderService, ProviderServiceError, UpdateProviderRequest,
@@ -367,22 +369,23 @@ where
                 _ => method_not_allowed(),
             };
         }
-        if let Some((id, rotate)) = api_key_item_path(&path) {
-            return if rotate {
-                match method {
-                    Method::POST => self.rotate_api_key(principal, parse_api_key_id(id)).await,
+        if let Some((id, action)) = api_key_item_path(&path) {
+            let id = parse_api_key_id(id);
+            return match action {
+                ApiKeyAction::Rotate => match method {
+                    Method::POST => self.rotate_api_key(principal, id).await,
                     _ => method_not_allowed(),
-                }
-            } else {
-                match method {
-                    Method::GET => self.get_api_key(principal, parse_api_key_id(id)).await,
-                    Method::PATCH => {
-                        self.update_api_key(principal, parse_api_key_id(id), request)
-                            .await
-                    }
-                    Method::DELETE => self.delete_api_key(principal, parse_api_key_id(id)).await,
+                },
+                ApiKeyAction::Debug => match method {
+                    Method::POST => self.debug_api_key(principal, id, request).await,
                     _ => method_not_allowed(),
-                }
+                },
+                ApiKeyAction::Item => match method {
+                    Method::GET => self.get_api_key(principal, id).await,
+                    Method::PATCH => self.update_api_key(principal, id, request).await,
+                    Method::DELETE => self.delete_api_key(principal, id).await,
+                    _ => method_not_allowed(),
+                },
             };
         }
         if path == "/admin/api/model-aliases" {
@@ -939,6 +942,201 @@ where
             ),
             Err(error) => self.credential_error(error),
         }
+    }
+
+    async fn debug_api_key<B>(
+        &self,
+        principal: Principal,
+        id: ApiKeyId,
+        request: Request<B>,
+    ) -> Response<ApiBody>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let owned = match self.credentials.get_api_key(id).await {
+            Ok(api_key) => api_key,
+            Err(error) => return self.credential_error(error),
+        };
+        if !self.may_reach(principal, owned.api_key().account_id()) {
+            return forbidden();
+        }
+        let Ok(input) =
+            read_json::<_, DebugCredentialBody>(request.into_body(), self.current_body_timeout())
+                .await
+        else {
+            return invalid_input("Invalid credential debug request.");
+        };
+        let message = match input.message {
+            Some(message)
+                if message.chars().all(char::is_whitespace)
+                    || message.chars().count() > MAX_DEBUG_MESSAGE_CHARS =>
+            {
+                return invalid_input("Invalid credential debug request.");
+            }
+            Some(message) => Some(message),
+            None => None,
+        };
+        if input.history.len() > MAX_DEBUG_HISTORY {
+            return invalid_input("Invalid credential debug request.");
+        }
+        let mut history = Vec::with_capacity(input.history.len());
+        for item in input.history {
+            if item.content.chars().all(char::is_whitespace)
+                || item.content.chars().count() > MAX_DEBUG_MESSAGE_CHARS
+            {
+                return invalid_input("Invalid credential debug request.");
+            }
+            history.push(ChatTurn {
+                role: match item.role {
+                    DebugChatRoleBody::User => ChatRole::User,
+                    DebugChatRoleBody::Assistant => ChatRole::Assistant,
+                },
+                content: item.content,
+            });
+        }
+        if input.conditions.len() > MAX_API_KEY_PROVIDERS {
+            return invalid_input("Invalid credential debug request.");
+        }
+        let mut conditions = Vec::with_capacity(input.conditions.len());
+        let mut seen = Vec::with_capacity(input.conditions.len());
+        for item in input.conditions {
+            let Some(provider_id) = ProviderId::try_from(item.provider_id).ok() else {
+                return invalid_input("Invalid credential debug request.");
+            };
+            if seen.contains(&provider_id) || !owned.allows(provider_id) {
+                return invalid_input("Invalid credential debug request.");
+            }
+            seen.push(provider_id);
+            conditions.push((provider_id, item.condition));
+        }
+        let explicit_provider_id = match input.provider_id {
+            Some(raw) => match ProviderId::try_from(raw).ok() {
+                Some(provider_id) => Some(provider_id),
+                None => return invalid_input("Invalid credential debug request."),
+            },
+            None => None,
+        };
+
+        let account = match self
+            .credentials
+            .get_account(owned.api_key().account_id())
+            .await
+        {
+            Ok(account) => Some(account),
+            Err(CredentialServiceError::NotFound) => None,
+            Err(error) => return self.credential_error(error),
+        };
+        let mut provider_ids: Vec<ProviderId> = owned
+            .bindings()
+            .iter()
+            .map(|binding| binding.provider_id)
+            .collect();
+        if let Some(default_provider_id) = owned.api_key().default_provider_id()
+            && !provider_ids.contains(&default_provider_id)
+        {
+            provider_ids.push(default_provider_id);
+        }
+        let mut providers = Vec::with_capacity(provider_ids.len());
+        for provider_id in provider_ids {
+            match self.providers.get(provider_id).await {
+                Ok(provider) => providers.push(DebugProvider {
+                    id: provider.id(),
+                    status: provider.status(),
+                    health: provider.health(),
+                }),
+                Err(ProviderServiceError::NotFound) => {}
+                Err(error) => return self.provider_error(error),
+            }
+        }
+
+        let mut decision = credential_debug::evaluate(
+            &DebugSubject {
+                credential_enabled: owned.api_key().status() == ApiKeyStatus::Enabled,
+                expired: owned.api_key().is_expired_at(Utc::now()),
+                account_present: account.is_some(),
+                account_enabled: account
+                    .as_ref()
+                    .is_some_and(|account| account.status() == AccountStatus::Enabled),
+                default_provider_id: owned.api_key().default_provider_id(),
+                bindings: owned
+                    .bindings()
+                    .iter()
+                    .map(|binding| binding.provider_id)
+                    .collect(),
+                providers,
+            },
+            &DebugQuery {
+                explicit_provider_id,
+                conditions,
+            },
+        );
+        let mut reply = None;
+        let mut upstream_status = None;
+        let mut upstream_error = None;
+        if let Some(message) = message
+            .as_deref()
+            .filter(|_| decision.strategy == credential_debug::DebugStrategy::Forward)
+        {
+            let outcome = self
+                .forward_debug_message(decision.selected_provider_id, message, &history)
+                .await;
+            decision.contacted_upstream = outcome.contacted;
+            reply = outcome.reply;
+            upstream_status = outcome.status;
+            upstream_error = outcome.error;
+        }
+        json_response(
+            StatusCode::OK,
+            &DebugCredentialView {
+                decision,
+                message,
+                reply,
+                upstream_status,
+                upstream_error,
+            },
+        )
+    }
+
+    /// Forwards one admitted debug message to the already selected provider.
+    ///
+    /// The upstream credential is decrypted for this call and dropped with it.
+    /// A failure here is a display-safe code, never the credential.
+    async fn forward_debug_message(
+        &self,
+        selected: Option<i64>,
+        message: &str,
+        history: &[ChatTurn],
+    ) -> debug_chat::ChatOutcome {
+        let Some(provider_id) = selected.and_then(|raw| ProviderId::try_from(raw).ok()) else {
+            return debug_failure("target_invalid");
+        };
+        let provider = match self.providers.get(provider_id).await {
+            Ok(provider) => provider,
+            Err(_) => return debug_failure("target_invalid"),
+        };
+        let key = match self
+            .providers
+            .cipher()
+            .decrypt(provider.upstream_api_key_ciphertext())
+        {
+            Ok(key) => key,
+            Err(_) => return debug_failure("credential_unreadable"),
+        };
+        let mut messages = history.to_vec();
+        messages.push(ChatTurn {
+            role: ChatRole::User,
+            content: message.to_owned(),
+        });
+        debug_chat::complete(
+            provider.endpoint(),
+            provider.protocol_type(),
+            &key,
+            &messages,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        )
+        .await
     }
 
     async fn rotate_api_key(&self, principal: Principal, id: ApiKeyId) -> Response<ApiBody> {
@@ -1699,6 +1897,56 @@ struct CreateApiKeyBody {
     max_websockets: Option<u32>,
 }
 
+/// Longest chat message a debug check will accept, counted in Unicode scalars.
+const MAX_DEBUG_MESSAGE_CHARS: usize = 4_000;
+const MAX_DEBUG_HISTORY: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebugConditionBody {
+    provider_id: i64,
+    condition: SimulatedCondition,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DebugChatRoleBody {
+    User,
+    Assistant,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebugChatMessageBody {
+    role: DebugChatRoleBody,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebugCredentialBody {
+    /// Absent means the caller is reading the current decision, not recording a message.
+    #[serde(default)]
+    message: Option<String>,
+    /// Earlier user and model turns. Debug notes are not part of this list.
+    #[serde(default)]
+    history: Vec<DebugChatMessageBody>,
+    /// Absent uses the credential's own selection. Present names one provider.
+    #[serde(default)]
+    provider_id: Option<i64>,
+    conditions: Vec<DebugConditionBody>,
+}
+
+#[derive(Serialize)]
+struct DebugCredentialView {
+    #[serde(flatten)]
+    decision: credential_debug::DebugDecision,
+    message: Option<String>,
+    reply: Option<String>,
+    upstream_status: Option<u16>,
+    upstream_error: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateApiKeyBody {
@@ -1719,6 +1967,15 @@ struct UpdateApiKeyBody {
     /// object leaves every bound unchanged, and a present one names all three,
     /// so a single edit can widen, narrow, or clear them together.
     admission: Option<CredentialAdmissionFields>,
+}
+
+fn debug_failure(code: &str) -> debug_chat::ChatOutcome {
+    debug_chat::ChatOutcome {
+        contacted: false,
+        status: None,
+        reply: None,
+        error: Some(code.to_owned()),
+    }
 }
 
 /// Reads a field that is absent, null, or a value.
@@ -2290,14 +2547,24 @@ fn account_item_path(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
-/// Splits `/admin/api/api-keys/{id}` and its `:rotate` action.
-fn api_key_item_path(path: &str) -> Option<(&str, bool)> {
+/// Which credential path was named.
+enum ApiKeyAction {
+    Item,
+    Rotate,
+    Debug,
+}
+
+/// Splits `/admin/api/api-keys/{id}` and its `:rotate` and `:debug` actions.
+fn api_key_item_path(path: &str) -> Option<(&str, ApiKeyAction)> {
     let suffix = path.strip_prefix("/admin/api/api-keys/")?;
-    let (id, rotate) = match suffix.strip_suffix(":rotate") {
-        Some(id) => (id, true),
-        None => (suffix, false),
+    let (id, action) = if let Some(id) = suffix.strip_suffix(":rotate") {
+        (id, ApiKeyAction::Rotate)
+    } else if let Some(id) = suffix.strip_suffix(":debug") {
+        (id, ApiKeyAction::Debug)
+    } else {
+        (suffix, ApiKeyAction::Item)
     };
-    (!id.is_empty() && !id.contains('/')).then_some((id, rotate))
+    (!id.is_empty() && !id.contains('/')).then_some((id, action))
 }
 
 fn model_alias_item_path(path: &str) -> Option<i64> {
