@@ -3,14 +3,20 @@ import assert from 'node:assert/strict'
 
 import {
   addModel,
+  addTarget,
   modelDraftsFor,
   readModels,
   removeModel,
+  removeTarget,
   renameModel,
   setDefaultModel,
-  setModelTarget,
+  setTarget,
+  targetedProviders,
   type CustomModelDraft,
 } from './models.ts'
+
+/** Allowed models 11 and 12 belong to provider 1, 21 and 22 to provider 2. */
+const providerOf = (id: number) => ({ 11: 1, 12: 1, 21: 2, 22: 2 })[id]
 
 function drafts(): CustomModelDraft[] {
   return modelDraftsFor([
@@ -30,17 +36,18 @@ function drafts(): CustomModelDraft[] {
   ])
 }
 
-test('stored custom models read back with their targets keyed by provider', () => {
+test('stored custom models read back with their targets in stored order', () => {
   const read = drafts()
   assert.equal(read[0].name, 'coding')
   assert.equal(read[0].is_default, true)
-  assert.deepEqual(read[0].targets, { 1: 11, 2: 21 })
-  assert.deepEqual(read[1].targets, { 2: 22 })
+  assert.deepEqual(read[0].targets, [11, 21])
+  assert.deepEqual(read[1].targets, [22])
 })
 
-test('the first added model becomes the default and later ones do not', () => {
+test('a new model starts with one unchosen target, and only the first is the default', () => {
   const first = addModel([])
   assert.equal(first[0].is_default, true)
+  assert.deepEqual(first[0].targets, [null])
   const second = addModel(first)
   assert.equal(second[1].is_default, false)
 })
@@ -57,41 +64,40 @@ test('removing the default hands the role to the first model left', () => {
   assert.equal(remaining[0].is_default, true)
 })
 
-test('a write names targets in provider order and skips unbound providers', () => {
-  const read = readModels(drafts(), [2, 1])
+test('target rows are added, chosen, and removed per model', () => {
+  let edited = addTarget(drafts(), 1)
+  assert.deepEqual(edited[1].targets, [22, null])
+  edited = setTarget(edited, 1, 1, 12)
+  assert.deepEqual(edited[1].targets, [22, 12])
+  edited = removeTarget(edited, 1, 0)
+  assert.deepEqual(edited[1].targets, [12])
+  assert.deepEqual(edited[0].targets, [11, 21])
+})
+
+test('the providers reached follow the order targets are first chosen', () => {
+  assert.deepEqual(targetedProviders(drafts(), providerOf), [1, 2])
+  assert.deepEqual(targetedProviders(setTarget(drafts(), 0, 0, null), providerOf), [2])
+  assert.deepEqual(targetedProviders(addModel([]), providerOf), [])
+})
+
+test('a write keeps target order, skips unchosen rows, and trims names', () => {
+  const read = readModels(addTarget(renameModel(drafts(), 1, '  prose  '), 1), providerOf)
   assert.deepEqual(read, {
     value: [
-      { name: 'coding', is_default: true, provider_model_ids: [21, 11] },
-      { name: 'writing', is_default: false, provider_model_ids: [22] },
+      { name: 'coding', is_default: true, provider_model_ids: [11, 21] },
+      { name: 'prose', is_default: false, provider_model_ids: [22] },
     ],
   })
-  const narrowed = readModels(drafts(), [2])
-  assert.deepEqual('value' in narrowed && narrowed.value[0].provider_model_ids, [21])
-})
-
-test('a target kept for an unbound provider returns when the provider is bound again', () => {
-  const edited = setModelTarget(drafts(), 1, 1, 12)
-  assert.deepEqual(readModels(edited, [2]), {
-    value: [
-      { name: 'coding', is_default: true, provider_model_ids: [21] },
-      { name: 'writing', is_default: false, provider_model_ids: [22] },
-    ],
-  })
-  const rebound = readModels(edited, [1, 2])
-  assert.deepEqual('value' in rebound && rebound.value[1].provider_model_ids, [12, 22])
-})
-
-test('names are trimmed before they are written', () => {
-  const read = readModels(renameModel(drafts(), 1, '  prose  '), [1, 2])
-  assert.equal('value' in read && read.value[1].name, 'prose')
 })
 
 test('the page refuses what the server would refuse', () => {
-  assert.deepEqual(readModels([], [1]), { error: 'models.required' })
-  assert.deepEqual(readModels(renameModel(drafts(), 0, ' '), [1, 2]), { error: 'models.nameRequired' })
-  assert.deepEqual(readModels(renameModel(drafts(), 1, 'coding '), [1, 2]), { error: 'models.duplicate' })
+  assert.deepEqual(readModels([], providerOf), { error: 'models.required' })
+  assert.deepEqual(readModels(renameModel(drafts(), 0, ' '), providerOf), { error: 'models.nameRequired' })
+  assert.deepEqual(readModels(renameModel(drafts(), 1, 'coding '), providerOf), { error: 'models.duplicate' })
   const twoDefaults = drafts().map((draft) => ({ ...draft, is_default: true }))
-  assert.deepEqual(readModels(twoDefaults, [1, 2]), { error: 'models.oneDefault' })
-  assert.deepEqual(readModels(drafts(), [1]), { error: 'models.targetRequired' })
-  assert.deepEqual(readModels(setModelTarget(drafts(), 1, 2, null), [1, 2]), { error: 'models.targetRequired' })
+  assert.deepEqual(readModels(twoDefaults, providerOf), { error: 'models.oneDefault' })
+  assert.deepEqual(readModels(setTarget(drafts(), 1, 0, null), providerOf), { error: 'models.targetRequired' })
+  assert.deepEqual(readModels(setTarget(drafts(), 1, 0, 99), providerOf), { error: 'models.targetRequired' })
+  const twice = setTarget(addTarget(drafts(), 1), 1, 1, 21)
+  assert.deepEqual(readModels(twice, providerOf), { error: 'models.providerTwice' })
 })

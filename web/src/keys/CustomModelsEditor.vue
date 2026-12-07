@@ -3,24 +3,26 @@ import type { ProviderModel } from '../api/client.ts'
 import { t } from '../locale/state.ts'
 import {
   addModel,
+  addTarget,
   removeModel,
+  removeTarget,
   renameModel,
   setDefaultModel,
-  setModelTarget,
+  setTarget,
   type CustomModelDraft,
 } from './models.ts'
 
 /**
- * Edits a credential's custom models against its bound providers.
+ * Edits a credential's custom models, name first.
  *
- * Each model chooses at most one allowed model per bound provider, so the
- * editor offers one choice per provider rather than a free list of targets.
+ * Each model lists the providers it reaches as rows; a row chooses one allowed
+ * model, which names its provider, so a model can reach several providers.
  */
 const props = defineProps<{
   modelValue: CustomModelDraft[]
-  providerIds: number[]
+  /** Every provider the operator may choose from, in list order. */
+  providers: { id: number; name: string }[]
   providerModels: Record<number, ProviderModel[]>
-  providerName: (providerId: number) => string
   /** Keeps the default choices of two editors on one page apart. */
   group: string
 }>()
@@ -35,8 +37,8 @@ function label(draft: CustomModelDraft): string {
   return draft.name.trim() || t('models.unnamed')
 }
 
-function onTarget(index: number, providerId: number, value: string) {
-  update(setModelTarget(props.modelValue, index, providerId, value === '' ? null : Number(value)))
+function onTarget(index: number, row: number, value: string) {
+  update(setTarget(props.modelValue, index, row, value === '' ? null : Number(value)))
 }
 </script>
 
@@ -44,45 +46,60 @@ function onTarget(index: number, providerId: number, value: string) {
   <fieldset class="wide custom-models">
     <legend>{{ t('models.legend') }}</legend>
     <p class="section-note">{{ t('models.note') }}</p>
-    <p v-if="providerIds.length === 0" class="section-note">{{ t('models.noProviders') }}</p>
     <div v-for="(draft, index) in modelValue" :key="index" class="custom-model">
-      <input
-        :value="draft.name"
-        maxlength="128"
-        :placeholder="t('models.name')"
-        :aria-label="t('models.name')"
-        @input="update(renameModel(modelValue, index, ($event.target as HTMLInputElement).value))"
-      />
-      <label class="binding">
+      <div class="custom-model-head">
         <input
-          type="radio"
-          :name="`${group}-default-model`"
-          :checked="draft.is_default"
-          :aria-label="t('models.defaultFor', { name: label(draft) })"
-          @change="update(setDefaultModel(modelValue, index))"
+          :value="draft.name"
+          maxlength="128"
+          :placeholder="t('models.name')"
+          :aria-label="t('models.name')"
+          @input="update(renameModel(modelValue, index, ($event.target as HTMLInputElement).value))"
         />
-        {{ t('models.default') }}
-      </label>
-      <select
-        v-for="providerId in providerIds"
-        :key="providerId"
-        :value="draft.targets[providerId] ?? ''"
-        :aria-label="t('models.targetFor', { name: label(draft), provider: providerName(providerId) })"
-        :title="providerName(providerId)"
-        @change="onTarget(index, providerId, ($event.target as HTMLSelectElement).value)"
-      >
-        <option value="">{{ providerName(providerId) }}: {{ t('models.none') }}</option>
-        <option v-for="allowed in providerModels[providerId] ?? []" :key="allowed.id" :value="allowed.id">
-          {{ providerName(providerId) }}: {{ allowed.upstream_model }}
-        </option>
-      </select>
+        <label class="binding">
+          <input
+            type="radio"
+            :name="`${group}-default-model`"
+            :checked="draft.is_default"
+            :aria-label="t('models.defaultFor', { name: label(draft) })"
+            @change="update(setDefaultModel(modelValue, index))"
+          />
+          {{ t('models.default') }}
+        </label>
+        <button
+          class="button ghost"
+          type="button"
+          :aria-label="t('models.removeNamed', { name: label(draft) })"
+          @click="update(removeModel(modelValue, index))"
+        >{{ t('models.remove') }}</button>
+      </div>
+      <div v-for="(target, row) in draft.targets" :key="row" class="custom-model-target">
+        <select
+          :value="target ?? ''"
+          :aria-label="t('models.targetFor', { name: label(draft), index: row + 1 })"
+          @change="onTarget(index, row, ($event.target as HTMLSelectElement).value)"
+        >
+          <option value="">{{ t('models.choose') }}</option>
+          <optgroup v-for="provider in providers" :key="provider.id" :label="provider.name">
+            <option v-for="allowed in providerModels[provider.id] ?? []" :key="allowed.id" :value="allowed.id">
+              {{ provider.name }}: {{ allowed.upstream_model }}
+            </option>
+          </optgroup>
+        </select>
+        <button
+          class="button ghost"
+          type="button"
+          :aria-label="t('models.removeTarget', { name: label(draft), index: row + 1 })"
+          @click="update(removeTarget(modelValue, index, row))"
+        >{{ t('action.remove') }}</button>
+      </div>
       <button
         class="button ghost"
         type="button"
-        :aria-label="t('models.removeNamed', { name: label(draft) })"
-        @click="update(removeModel(modelValue, index))"
-      >{{ t('models.remove') }}</button>
+        :aria-label="t('models.addTargetFor', { name: label(draft) })"
+        @click="update(addTarget(modelValue, index))"
+      >{{ t('models.addTarget') }}</button>
     </div>
+    <p v-if="providers.length === 0" class="section-note">{{ t('models.noProviders') }}</p>
     <button class="button ghost" type="button" @click="update(addModel(modelValue))">{{ t('models.add') }}</button>
   </fieldset>
 </template>

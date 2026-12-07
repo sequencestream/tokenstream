@@ -189,56 +189,57 @@ async function signIn(page, origin) {
   await page.getByRole('heading', { name: 'Credentials' }).waitFor()
 }
 
-/** Creates a provider through the page, returning its name. */
-async function createProvider(page, name) {
-  await page.getByRole('button', { name: 'Providers' }).click()
-  await page.getByRole('button', { name: 'New provider' }).click()
-  await page.getByPlaceholder('primary-openai').waitFor()
-  await page.getByPlaceholder('primary-openai').fill(name)
-  await page.getByPlaceholder('https://api.example.com').fill('https://api.example.com')
-  await page.getByLabel('Upstream API key').fill('upstream-secret')
-  await page.getByRole('button', { name: 'Create provider' }).click()
-  await page.getByRole('row').filter({ hasText: name }).waitFor()
-}
-
 /** The upstream model every provider in the suite allows. */
 const UPSTREAM_MODEL = 'browser-model'
 
-/** Allows the suite's upstream model on a provider from its models panel. */
-async function allowModel(page, providerName) {
+/**
+ * Creates a provider and its allowed models from the provider dialog.
+ *
+ * `models` is a list of `[upstream model, cost ratio]`; the dialog starts with
+ * one row and gains one per extra model.
+ */
+async function createProvider(page, name, models = [[UPSTREAM_MODEL, '2.5']]) {
   await page.getByRole('button', { name: 'Providers' }).click()
-  const toggle = page
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell', { name: providerName, exact: true }) })
-    .getByRole('button', { name: 'Models', exact: true })
-  await toggle.click()
-  const panel = page.locator('tr.models-row')
-  await panel.getByRole('heading', { name: `Models allowed on ${providerName}` }).waitFor()
-  await panel.getByText('No models are allowed yet').waitFor()
-  await panel.getByPlaceholder('Upstream model').fill(UPSTREAM_MODEL)
-  await panel.getByPlaceholder('Cost ratio').fill('2.5')
-  await panel.getByRole('button', { name: 'Allow model' }).click()
-  await page.getByRole('status').filter({ hasText: 'Model allowed.' }).waitFor()
-  assert.equal(await panel.locator('input[aria-label="Upstream model name"]').first().inputValue(), UPSTREAM_MODEL)
-  await toggle.click()
-  await panel.waitFor({ state: 'detached' })
+  await page.getByRole('button', { name: 'New provider' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add provider' })
+  await dialog.getByPlaceholder('primary-openai').fill(name)
+  await dialog.getByPlaceholder('https://api.example.com').fill('https://api.example.com')
+  await dialog.getByLabel('Upstream API key').fill('upstream-secret')
+  for (const [index, [model, ratio]] of models.entries()) {
+    if (index > 0) await dialog.getByRole('button', { name: 'Add model' }).click()
+    await dialog.getByLabel(`Upstream model ${index + 1}`).fill(model)
+    await dialog.getByLabel(`Cost ratio ${index + 1}`).fill(ratio)
+  }
+  await dialog.getByRole('button', { name: 'Create provider' }).click()
+  await page.getByRole('status').filter({ hasText: 'Provider created.' }).waitFor()
+  await dialog.waitFor({ state: 'hidden' })
+  await page.getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) }).waitFor()
 }
 
-/** Issues a credential bound to one provider, returning its one-time plaintext. */
+function providerRow(page, name) {
+  return page.getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) })
+}
+
 /** The admission bounds the suite issues every credential with. */
 const CREDENTIAL_BOUNDS = { maxConcurrent: 4, maxRate: 20, maxWebsockets: 2 }
 
+/** Names the custom model `coding` first, then chooses its model on one provider. */
+async function nameCodingModel(dialog, providerName) {
+  await dialog.getByLabel('Model name').fill('coding')
+  await dialog
+    .getByLabel('Provider model 1 of coding')
+    .selectOption({ label: `${providerName}: ${UPSTREAM_MODEL}` })
+}
+
+/** Issues a credential whose one custom model reaches one provider, returning its plaintext. */
 async function issueCredential(page, providerName, keyName) {
   await page.getByRole('button', { name: 'Credentials' }).click()
   await page.getByRole('button', { name: 'Create credential' }).click()
   const dialog = page.getByRole('dialog', { name: 'Issue credential' })
   await dialog.getByPlaceholder('ci').fill(keyName)
-  await dialog.locator('.binding').filter({ hasText: providerName }).locator('input').check()
-  // A credential with no custom model accepts nothing, so the dialog names one.
-  await dialog.getByLabel('Model name').fill('coding')
-  await dialog
-    .getByLabel(`Upstream model of coding on ${providerName}`)
-    .selectOption({ label: `${providerName}: ${UPSTREAM_MODEL}` })
+  await nameCodingModel(dialog, providerName)
+  // The provider set follows the models, so the chosen provider is now listed.
+  await dialog.locator('.provider-order .binding-name').filter({ hasText: providerName }).waitFor()
   await dialog.getByLabel('Max concurrent requests').fill(String(CREDENTIAL_BOUNDS.maxConcurrent))
   await dialog.getByLabel('Max requests per second').fill(String(CREDENTIAL_BOUNDS.maxRate))
   await dialog.getByLabel('Max WebSocket connections').fill(String(CREDENTIAL_BOUNDS.maxWebsockets))
@@ -262,125 +263,99 @@ async function createAccount(page, name) {
 }
 
 /**
- * Edits one issued credential in place, from the page.
+ * Edits one issued credential from the edit dialog.
  *
  * The whole point of the edit is that the credential survives it, so this walks
- * a single credential through a rename, a status change, a provider reorder,
- * a default change, a bound change, and a cleared bound, and checks that the
- * list shows each one afterwards.
+ * a single credential through a rename, a status change, a bound change, a
+ * cleared bound, a second provider for its custom model, and a default change,
+ * and checks that the list and the details show each one afterwards.
  */
-async function editCredentialInPlace(page, keyName, providerName, label, issuedCredential) {
-  const row = page
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell', { name: keyName, exact: true }) })
+async function editCredential(page, keyName, providerName, label, issuedCredential) {
+  const row = (name) =>
+    page.getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) })
+  const dialog = page.getByRole('dialog', { name: 'Edit credential' })
 
-  // The issue form and an open inline edit share the same bound labels, so
-  // every edit interaction stays inside the row that is actually being edited.
-  const credentialEditRow = () =>
-    page.getByRole('row').filter({
-      has: page.getByRole('button', { name: 'Save changes', exact: true }),
-    })
+  await row(keyName).getByRole('button', { name: 'Edit', exact: true }).click()
 
-  await row.getByRole('button', { name: 'Edit' }).click()
-
-  // The stored bounds and provider set come back as drafts, so the edit starts
-  // from what is actually stored.
-  const editRow = credentialEditRow()
-  await editRow.waitFor()
-  assert.equal(
-    await editRow.getByLabel('Max concurrent requests').inputValue(),
-    String(CREDENTIAL_BOUNDS.maxConcurrent),
-  )
-  assert.equal(
-    await editRow.getByLabel('Max WebSocket connections').inputValue(),
-    String(CREDENTIAL_BOUNDS.maxWebsockets),
-  )
+  // The stored bounds come back as drafts, so the edit starts from what is stored.
+  assert.equal(await dialog.getByLabel('Max concurrent requests').inputValue(), String(CREDENTIAL_BOUNDS.maxConcurrent))
+  assert.equal(await dialog.getByLabel('Max WebSocket connections').inputValue(), String(CREDENTIAL_BOUNDS.maxWebsockets))
+  assert.equal(await dialog.getByLabel('Model name').inputValue(), 'coding')
 
   // A bound of zero is refused in the page, so no request is sent and the
-  // credential is left exactly as it was.
-  await editRow.getByLabel('Max concurrent requests').fill('0')
-  await editRow.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByText('A bound must be at least 1.').waitFor()
-  assert.equal(await editRow.getByRole('button', { name: 'Save changes' }).count(), 1)
+  // dialog stays open on the credential as it was.
+  await dialog.getByLabel('Max concurrent requests').fill('0')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await dialog.getByText('A bound must be at least 1.').waitFor()
 
   // So is a value that is not a count at all.
-  await editRow.getByLabel('Max concurrent requests').fill('lots')
-  await editRow.getByRole('button', { name: 'Save changes' }).click()
-  await page.getByText('Enter a whole number').waitFor()
+  await dialog.getByLabel('Max concurrent requests').fill('lots')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await dialog.getByText('Enter a whole number').waitFor()
 
   // Rename the credential, disable it, retune two bounds, and clear the third.
   const editedName = `ci-edited-${label}`
-  await editRow.getByLabel('Name', { exact: true }).fill(editedName)
-  await editRow.getByLabel('Status').selectOption('disabled')
-  await editRow.getByLabel('Max concurrent requests').fill('6')
-  await editRow.getByLabel('Max requests per second').fill('9')
-  await editRow.getByLabel('Max WebSocket connections').fill('')
-  // Give it an expiry the operator can read back on the row.
+  await dialog.getByLabel('Name', { exact: true }).fill(editedName)
+  await dialog.getByLabel('Status').selectOption('disabled')
+  await dialog.getByLabel('Max concurrent requests').fill('6')
+  await dialog.getByLabel('Max requests per second').fill('9')
+  await dialog.getByLabel('Max WebSocket connections').fill('')
   const expiry = new Date(Date.now() + 90 * 24 * 3600 * 1000)
   const pad = (part) => String(part).padStart(2, '0')
   const expiryDraft =
     `${expiry.getFullYear()}-${pad(expiry.getMonth() + 1)}-${pad(expiry.getDate())}` +
     `T${pad(expiry.getHours())}:${pad(expiry.getMinutes())}`
-  await editRow.getByLabel('Expires').fill(expiryDraft)
-  await editRow.getByRole('button', { name: 'Save changes' }).click()
+  await dialog.getByLabel('Expires').fill(expiryDraft)
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await dialog.waitFor({ state: 'hidden' })
 
-  // The list shows the new name, status, bounds, and expiry, and the edit is
-  // closed because the save succeeded.
-  const editedRow = page
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell', { name: editedName, exact: true }) })
-  await editedRow.waitFor()
-  await editedRow.getByRole('cell', { name: 'conc 6, rate 9' }).waitFor()
-  await editedRow.getByRole('cell', { name: 'disabled', exact: true }).waitFor()
-  await credentialEditRow().waitFor({ state: 'detached' })
+  await row(editedName).getByRole('cell', { name: 'conc 6, rate 9' }).waitFor()
+  await row(editedName).getByRole('cell', { name: 'disabled', exact: true }).waitFor()
 
-  // Reopen the edit and reorder the provider set, which is the credential's
-  // routing preference, then change the default within it.
-  await editedRow.getByRole('button', { name: 'Edit' }).click()
-  const reorderRow = credentialEditRow()
-  await reorderRow.waitFor()
-  const beforeOrder = await reorderRow.locator('.binding-name').allInnerTexts()
-  assert.equal(beforeOrder.length, 1)
-
-  // Leave edit mode before switching views so the list row is stable when we
-  // come back to bind the new provider.
-  await reorderRow.getByRole('button', { name: 'Cancel' }).click()
-  await createProvider(page, `browser-ordered-${label}`)
+  // A second provider joins the credential by giving its custom model a model
+  // there; the provider set follows, and the new provider becomes the default.
+  const orderedProvider = `browser-ordered-${label}`
+  await createProvider(page, orderedProvider)
   await page.getByRole('button', { name: 'Credentials' }).click()
-  const renamedRow = page
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell', { name: editedName, exact: true }) })
-  await renamedRow.getByRole('button', { name: 'Edit' }).click()
-
-  const bindingRow = credentialEditRow()
-  await bindingRow.waitFor()
-  await bindingRow.getByRole('checkbox', { name: `Add browser-ordered-${label}` }).check()
-  await bindingRow.locator('.row-bindings').getByLabel('Default').selectOption({ label: `browser-ordered-${label}` })
-  await bindingRow.getByRole('button', { name: 'Save changes' }).click()
-
-  const boundRow = page
-    .getByRole('row')
-    .filter({ has: page.getByRole('cell', { name: editedName, exact: true }) })
-  await boundRow.waitFor()
-  // Both providers are bound, with the new default marked, in the edited order.
-  await boundRow
-    .getByRole('cell', { name: new RegExp(`${providerName}.*browser-ordered-${label} \\(default\\)`) })
+  await row(editedName).getByRole('button', { name: 'Edit', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Add a provider to coding' }).click()
+  await dialog
+    .getByLabel('Provider model 2 of coding')
+    .selectOption({ label: `${orderedProvider}: ${UPSTREAM_MODEL}` })
+  assert.deepEqual(await dialog.locator('.provider-order .binding-name').allInnerTexts(), [providerName, orderedProvider])
+  await dialog.getByLabel('Default provider').selectOption({ label: orderedProvider })
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  await row(editedName)
+    .getByRole('cell', { name: new RegExp(`${providerName}.*${orderedProvider} \\(default\\)`) })
+    .waitFor()
+  await row(editedName)
+    .getByRole('cell', { name: `coding (default) → ${providerName}: ${UPSTREAM_MODEL}, ${orderedProvider}: ${UPSTREAM_MODEL}` })
     .waitFor()
 
   // Cancelling an edit discards the drafts and leaves the credential as stored.
-  await boundRow.getByRole('button', { name: 'Edit' }).click()
-  const discardRow = credentialEditRow()
-  await discardRow.waitFor()
-  await discardRow.getByLabel('Name', { exact: true }).fill('discarded-name')
-  await discardRow.getByRole('button', { name: 'Cancel' }).click()
-  await boundRow.getByRole('cell', { name: editedName, exact: true }).waitFor()
+  await row(editedName).getByRole('button', { name: 'Edit', exact: true }).click()
+  await dialog.getByLabel('Name', { exact: true }).fill('discarded-name')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await dialog.waitFor({ state: 'hidden' })
+  await row(editedName).waitFor()
   assert.equal(await page.getByText('discarded-name').count(), 0)
+
+  // The details show what is stored, and lead to the same edit.
+  await row(editedName).getByRole('button', { name: 'Details' }).click()
+  const details = page.getByRole('dialog', { name: `Credential ${editedName}` })
+  await details.getByRole('cell', { name: 'coding (default)' }).waitFor()
+  await details.getByText(expiry.getFullYear().toString(), { exact: false }).first().waitFor()
+  await details.getByRole('button', { name: 'Edit' }).click()
+  await details.waitFor({ state: 'hidden' })
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await dialog.waitFor({ state: 'hidden' })
 
   // The page offers no way to see or replace an issued plaintext: the credential
   // is edited in place, and the only one-time secret remains the rotation one.
   const issuedKeyId = issuedCredential.split('.', 1)[0]
-  await boundRow.getByRole('cell', { name: issuedKeyId, exact: true }).waitFor()
-  assert.equal(await boundRow.locator('input[type="password"]').count(), 0)
+  await row(editedName).getByRole('cell', { name: issuedKeyId, exact: true }).waitFor()
+  assert.equal(await row(editedName).locator('input').count(), 0)
   return editedName
 }
 
@@ -444,17 +419,44 @@ async function runSuite(browser, origin, label) {
     assert.equal(csrf.cache, 'no-store')
 
     // A provider issues no credential of its own, so nothing is shown when one
-    // is created.
+    // is created. Its dialog takes several allowed models at once.
     const providerName = `browser-${label}`
-    assert.equal(await page.getByPlaceholder('primary-openai').count(), 0)
     await page.getByRole('button', { name: 'Providers' }).click()
     await page.getByRole('button', { name: 'New provider' }).click()
-    await page.getByPlaceholder('primary-openai').waitFor()
-    await page.getByRole('button', { name: 'Cancel' }).click()
-    assert.equal(await page.getByPlaceholder('primary-openai').count(), 0)
-    await createProvider(page, providerName)
+    const providerDialog = page.getByRole('dialog', { name: 'Add provider' })
+    await providerDialog.getByPlaceholder('primary-openai').waitFor()
+    await providerDialog.getByRole('button', { name: 'Cancel' }).click()
+    await providerDialog.waitFor({ state: 'hidden' })
+    await createProvider(page, providerName, [
+      [UPSTREAM_MODEL, '2.5'],
+      ['browser-extra', '5'],
+    ])
     assert.equal(await page.locator('.credential-card').count(), 0)
-    await allowModel(page, providerName)
+    await providerRow(page, providerName).getByRole('cell', { name: `${UPSTREAM_MODEL}, browser-extra` }).waitFor()
+
+    // The details list every allowed model with its ratio and lead to the edit,
+    // which withdraws a model when its row is removed and the dialog saved.
+    await providerRow(page, providerName).getByRole('button', { name: 'Details' }).click()
+    const providerDetails = page.getByRole('dialog', { name: `Provider ${providerName}` })
+    await providerDetails.getByRole('cell', { name: 'browser-extra' }).waitFor()
+    await providerDetails.getByRole('cell', { name: '5', exact: true }).waitFor()
+    await providerDetails.getByRole('button', { name: 'Edit' }).click()
+    const providerEdit = page.getByRole('dialog', { name: 'Edit provider' })
+    assert.equal(await providerEdit.getByLabel('Upstream model 2').inputValue(), 'browser-extra')
+    assert.equal(await providerEdit.getByLabel('Upstream API key').inputValue(), '')
+    await providerEdit.getByRole('button', { name: 'Remove model 2' }).click()
+    await providerEdit.getByRole('button', { name: 'Save changes' }).click()
+    await page.getByRole('status').filter({ hasText: 'Provider updated.' }).waitFor()
+    await providerEdit.waitFor({ state: 'hidden' })
+    await providerRow(page, providerName).getByRole('cell', { name: UPSTREAM_MODEL, exact: true }).waitFor()
+
+    // A malformed ratio is refused before anything is written.
+    await providerRow(page, providerName).getByRole('button', { name: 'Edit', exact: true }).click()
+    await providerEdit.getByLabel('Cost ratio 1').fill('0')
+    await providerEdit.getByRole('button', { name: 'Save changes' }).click()
+    await providerEdit.getByText('A cost ratio is a positive number').waitFor()
+    await providerEdit.getByRole('button', { name: 'Cancel' }).click()
+    await providerEdit.waitFor({ state: 'hidden' })
 
     // The baseline is chosen in settings; every ratio is then measured against it.
     await page.getByRole('button', { name: 'Settings' }).click()
@@ -491,7 +493,7 @@ async function runSuite(browser, origin, label) {
     await page.getByRole('button', { name: 'Create credential' }).click()
     const rejectedDialog = page.getByRole('dialog', { name: 'Issue credential' })
     await rejectedDialog.getByPlaceholder('ci').fill(`${keyName}-rejected`)
-    await rejectedDialog.locator('.binding').filter({ hasText: providerName }).locator('input').check()
+    await nameCodingModel(rejectedDialog, providerName)
     await rejectedDialog.getByLabel('Max concurrent requests').fill('0')
     await rejectedDialog.getByRole('button', { name: 'Submit', exact: true }).click()
     await rejectedDialog.getByText('A bound must be at least 1.').waitFor()
@@ -502,7 +504,7 @@ async function runSuite(browser, origin, label) {
     assert.equal(await page.locator('.credential-card').count(), 0)
     assert.equal(await page.getByText(createdCredential).count(), 0)
 
-    const editedKeyName = await editCredentialInPlace(
+    const editedKeyName = await editCredential(
       page,
       keyName,
       providerName,

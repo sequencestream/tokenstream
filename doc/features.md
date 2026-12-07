@@ -19,7 +19,7 @@
     - WebSocket handshake validation — Validate the upstream handshake before accepting the downstream upgrade, allowing client-owned fallback.
 - Provider management — Configure multiple upstreams and select exactly one for each request.
   - Provider configuration — Manage shared upstream connections as an administrator.
-    - Provider lifecycle — Create, list, inspect, edit, enable, disable, and delete unreferenced providers.
+    - Provider lifecycle — Create, list, inspect, edit, enable, disable, and delete unreferenced providers; create, details, and edit are dialogs, and one dialog sets a provider together with its allowed models.
     - Endpoint and upstream key — Configure the protocol, base endpoint, and replaceable upstream API key.
     - Restricted deletion — Preserve providers referenced by credentials, request logs, or the cost baseline.
   - Model allowlists and cost ratios — Control which upstream models each provider serves.
@@ -43,7 +43,7 @@
     - Bootstrap administrator — Initialize and protect the administrator account against disablement or demotion.
   - Credential lifecycle — Manage account-owned gateway access keys.
     - Credential issuance — Create a key and display its plaintext once.
-    - In-place editing — Change name, status, expiration, provider bindings, default provider, custom models, and bounds without replacing the secret.
+    - In-place editing — Change name, status, expiration, custom models, provider order, default provider, and bounds from an edit dialog without replacing the secret. A details dialog shows the stored credential.
     - Credential rotation — Issue a replacement credential once and invalidate the previous credential for new requests.
     - Disablement and expiry — Reject new authentication for disabled or expired credentials.
     - Restricted deletion — Delete credentials only when no request log references them.

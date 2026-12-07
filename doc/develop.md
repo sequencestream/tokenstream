@@ -150,6 +150,7 @@ The administration page is served by the control-plane listener. Production sess
 | Command | Checks |
 | --- | --- |
 | `make` | List available commands |
+| `make format` | Apply rustfmt after every code change |
 | `make lint` | Rust formatting, strict Clippy, frontend typecheck |
 | `make arch-check` | Production module classification and dependency boundaries; no external service required |
 | `make test` | Locked Rust test suite; PostgreSQL required |

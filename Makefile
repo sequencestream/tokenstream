@@ -1,6 +1,6 @@
 # Developer shortcuts. Run `make` or `make help` to list targets.
 
-.PHONY: help lint fmt fmt-check clippy arch-check \
+.PHONY: help lint format fmt fmt-check clippy arch-check \
   web-deps web-check web-test web-build \
   test test-unit test-web test-compat run-core-protocol-test \
   build package gate ci run clean
@@ -10,7 +10,7 @@ help:
 	@echo ""
 	@echo "Lint"
 	@echo "  lint         rustfmt --check, Clippy (-D warnings), and web typecheck"
-	@echo "  fmt          Apply rustfmt"
+	@echo "  format       Apply rustfmt (alias: fmt)"
 	@echo "  fmt-check    rustfmt --check"
 	@echo "  clippy       Clippy with warnings denied"
 	@echo "  arch-check   Production Rust module boundary checks"
@@ -35,8 +35,10 @@ help:
 	@echo "  web-deps     Install administration frontend dependencies"
 	@echo "  clean        Remove Rust and frontend build artifacts"
 
-fmt:
+format:
 	cargo fmt
+
+fmt: format
 
 fmt-check:
 	cargo fmt --check

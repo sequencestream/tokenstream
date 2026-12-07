@@ -15,6 +15,7 @@ Every change must comply with the architecture, relevant module designs, and ADR
 
 ## Working Rules
 
+- Run `make format` after every code change.
 - Keep the architecture simple and elegant; make the smallest change that satisfies the feature and prefer existing files.
 - Do not introduce application-payload types into the proxy core.
 - Obtain approval before adding out-of-scope features.

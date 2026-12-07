@@ -24,7 +24,7 @@ fn startup_with_only_home_uses_compiled_defaults() {
     let data_dir = directory.path().join(".tokenstream");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while std::time::Instant::now() < deadline {
-        if data_dir.join("master.key").is_file() {
+        if data_dir.join("master.key").is_file() && data_dir.join("admin.hash").is_file() {
             break;
         }
         if let Ok(Some(status)) = child.try_wait() {

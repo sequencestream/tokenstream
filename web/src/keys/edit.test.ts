@@ -6,8 +6,8 @@ import {
   editDraftFor,
   moveProvider,
   readExpiry,
-  removeProvider,
-  toggleProvider,
+  issueDraft,
+  syncProviders,
 } from './edit.ts'
 import type { ApiKey } from '../api/client.ts'
 
@@ -46,7 +46,7 @@ test('a stored credential reads back into a draft with its own order and bounds'
   // An absent bound is unbounded, which the page shows as an empty field.
   assert.equal(draft.bounds.max_requests_per_second, '')
   assert.equal(draft.bounds.max_websockets, '5')
-  assert.deepEqual(draft.models, [{ name: 'coding', is_default: true, targets: { 2: 21 } }])
+  assert.deepEqual(draft.models, [{ name: 'coding', is_default: true, targets: [21] }])
 })
 
 test('the draft copies the provider order instead of sharing it with the list', () => {
@@ -128,24 +128,20 @@ test('moving a provider that is not bound changes nothing', () => {
   assert.deepEqual(moveProvider([1, 2, 3], 9, 1), [1, 2, 3])
 })
 
-test('removing the current default clears it instead of stranding it', () => {
-  const result = removeProvider([1, 2, 3], 1, 1)
-  assert.deepEqual(result.provider_ids, [2, 3])
-  assert.equal(result.default_provider_id, null)
+test('a newly reached provider joins the end and the stored order is kept', () => {
+  assert.deepEqual(syncProviders([2, 1], 2, [1, 2, 3]), { provider_ids: [2, 1, 3], default_provider_id: 2 })
 })
 
-test('removing another provider leaves the default in place', () => {
-  const result = removeProvider([1, 2, 3], 1, 3)
-  assert.deepEqual(result.provider_ids, [1, 2])
-  assert.equal(result.default_provider_id, 1)
+test('a provider no longer reached leaves, and a default it held is cleared', () => {
+  assert.deepEqual(syncProviders([1, 2, 3], 1, [2, 3]), { provider_ids: [2, 3], default_provider_id: null })
+  assert.deepEqual(syncProviders([1, 2], 2, []), { provider_ids: [], default_provider_id: null })
 })
 
-test('toggling a provider adds it at the end and removes it again', () => {
-  const added = toggleProvider([1, 2], 1, 3)
-  assert.deepEqual(added.provider_ids, [1, 2, 3])
-  assert.equal(added.default_provider_id, 1)
-  const removed = toggleProvider(added.provider_ids, 1, 3)
-  assert.deepEqual(removed.provider_ids, [1, 2])
+test('an issue draft starts with one unnamed default model and no providers', () => {
+  const draft = issueDraft()
+  assert.deepEqual(draft.models, [{ name: '', is_default: true, targets: [null] }])
+  assert.deepEqual(draft.provider_ids, [])
+  assert.equal(draft.status, 'enabled')
 })
 
 test('one change set carries the whole edit, including a cleared default', () => {

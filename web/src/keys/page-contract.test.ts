@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { changeSetFor, editDraftFor, moveProvider, readExpiry, removeProvider } from './edit.ts'
-import { readModels } from './models.ts'
+import { changeSetFor, editDraftFor, moveProvider, readExpiry, syncProviders } from './edit.ts'
+import { readModels, removeTarget, targetedProviders } from './models.ts'
 import type { ApiKey } from '../api/client.ts'
 
 const stored: ApiKey = {
@@ -32,19 +32,23 @@ const stored: ApiKey = {
   created_at: '2026-01-01T00:00:00Z',
 }
 
+const providerOf = (id: number) => ({ 11: 1, 21: 2 })[id]
+
 function storedModels(draft: ReturnType<typeof editDraftFor>) {
-  const read = readModels(draft.models, draft.provider_ids)
+  const read = readModels(draft.models, providerOf)
   assert.equal('error' in read, false)
   return (read as { value: Parameters<typeof changeSetFor>[3] }).value
 }
 
 test('the page submits exactly the fields the credential edit accepts', () => {
   const draft = editDraftFor(stored)
-  // Reorder the set, drop a provider, and let the default be cleared with it.
+  // Reorder the set, then drop the only target on provider 1 so the provider
+  // and the default it held leave with it.
   draft.provider_ids = moveProvider(draft.provider_ids, 2, -1)
-  const dropped = removeProvider(draft.provider_ids, draft.default_provider_id, 1)
-  draft.provider_ids = dropped.provider_ids
-  draft.default_provider_id = dropped.default_provider_id
+  draft.models = removeTarget(draft.models, 0, 0)
+  const synced = syncProviders(draft.provider_ids, draft.default_provider_id, targetedProviders(draft.models, providerOf))
+  draft.provider_ids = synced.provider_ids
+  draft.default_provider_id = synced.default_provider_id
   draft.name = 'edited'
   draft.status = 'disabled'
   draft.bounds.max_concurrent_requests = '7'

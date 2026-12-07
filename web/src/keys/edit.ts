@@ -1,6 +1,6 @@
 import type { ApiKey, ApiKeyAdmissionWrite, ApiKeyModelWrite } from '../api/client.ts'
 import type { MessagePath } from '../locale/en.ts'
-import { modelDraftsFor, type CustomModelDraft } from './models.ts'
+import { addModel, modelDraftsFor, type CustomModelDraft } from './models.ts'
 
 /**
  * The credential edit, as the page holds it.
@@ -23,6 +23,19 @@ export interface CredentialEditDraft {
     max_concurrent_requests: string
     max_requests_per_second: string
     max_websockets: string
+  }
+}
+
+/** A blank credential for the issue dialog, with one model to name first. */
+export function issueDraft(): CredentialEditDraft {
+  return {
+    name: '',
+    status: 'enabled',
+    expires_at: '',
+    provider_ids: [],
+    default_provider_id: null,
+    models: addModel([]),
+    bounds: { max_concurrent_requests: '', max_requests_per_second: '', max_websockets: '' },
   }
 }
 
@@ -111,37 +124,23 @@ export function moveProvider(
 }
 
 /**
- * Drops a provider from the edit and clears a default it would strand.
+ * Keeps the provider set equal to the providers the custom models reach.
  *
- * A default outside the final set is refused by the server, so the page removes
- * it here instead of submitting a value the contract cannot accept.
+ * Providers already in the set keep their preference order, newly reached ones
+ * join at the end, and a default that is no longer reached is cleared, because
+ * the server refuses a default outside the set.
  */
-export function removeProvider(
+export function syncProviders(
   provider_ids: number[],
   default_provider_id: number | null,
-  providerId: number,
+  targeted: number[],
 ): { provider_ids: number[]; default_provider_id: number | null } {
-  const remaining = provider_ids.filter((id) => id !== providerId)
+  const kept = provider_ids.filter((id) => targeted.includes(id))
+  const next = [...kept, ...targeted.filter((id) => !kept.includes(id))]
   return {
-    provider_ids: remaining,
-    default_provider_id:
-      default_provider_id === providerId ||
-      (default_provider_id !== null && !remaining.includes(default_provider_id))
-        ? null
-        : default_provider_id,
+    provider_ids: next,
+    default_provider_id: default_provider_id !== null && next.includes(default_provider_id) ? default_provider_id : null,
   }
-}
-
-/** Adds or removes a provider, keeping the default consistent with the set. */
-export function toggleProvider(
-  provider_ids: number[],
-  default_provider_id: number | null,
-  providerId: number,
-): { provider_ids: number[]; default_provider_id: number | null } {
-  if (provider_ids.includes(providerId)) {
-    return removeProvider(provider_ids, default_provider_id, providerId)
-  }
-  return { provider_ids: [...provider_ids, providerId], default_provider_id }
 }
 
 /**
