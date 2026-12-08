@@ -283,6 +283,10 @@ async fn deploy(
                 format!("http://{}", upstream.address),
                 SecretString::new(UPSTREAM_KEY),
                 ProviderStatus::Enabled,
+                vec![(
+                    "initial-model".into(),
+                    tokenstream::domain::CostRatio::BASELINE,
+                )],
             )
             .with_admission(provider_admission),
         )

@@ -94,7 +94,7 @@ export function targetedProviders(drafts: CustomModelDraft[], providerOf: Provid
  * Converts drafts to the custom models one write submits.
  *
  * The server refuses the same shapes; checking here reports them before the
- * request leaves. Unchosen target rows are skipped.
+ * request leaves. Every displayed target must be chosen.
  */
 export function readModels(
   drafts: CustomModelDraft[],
@@ -108,7 +108,7 @@ export function readModels(
   const value: ApiKeyModelWrite[] = []
   for (const [index, draft] of drafts.entries()) {
     const chosen = draft.targets.filter((target): target is number => target !== null)
-    if (chosen.length === 0 || chosen.some((target) => providerOf(target) === undefined)) {
+    if (chosen.length !== draft.targets.length || chosen.length === 0 || chosen.some((target) => providerOf(target) === undefined)) {
       return { error: 'models.targetRequired' }
     }
     const providers = chosen.map((target) => providerOf(target))

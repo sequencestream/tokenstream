@@ -175,6 +175,7 @@ impl crate::MigrationRunner for Database {
 
 #[derive(Clone, Debug)]
 pub struct NewProvider {
+    models: Vec<(String, CostRatio)>,
     name: String,
     protocol_type: ProtocolType,
     endpoint: Url,
@@ -199,12 +200,18 @@ impl NewProvider {
             name,
             protocol_type,
             endpoint,
+            models: Vec::new(),
             upstream_api_key_ciphertext,
             status,
             admission: ProviderAdmission::default(),
             probe: None,
             created_at,
         }
+    }
+
+    pub(crate) fn with_models(mut self, models: Vec<(String, CostRatio)>) -> Self {
+        self.models = models;
+        self
     }
 
     /// Attaches this provider's admission bounds, refusing a zero bound.
@@ -1247,6 +1254,7 @@ pub enum RepositoryError {
     ModelTargetUnbound,
     /// Rescaling to a new baseline would move a ratio out of range.
     RatioOutOfRange,
+    LastModel,
     Storage,
     /// A pooled connection could not be acquired, or a query or transaction
     /// exceeded its execution deadline.
@@ -1289,6 +1297,7 @@ impl fmt::Display for RepositoryError {
             Self::Limit => "a configured item limit has been reached",
             Self::Baseline => "record is the cost baseline",
             Self::ModelTargetUnbound => "a custom model targets a provider outside the credential",
+            Self::LastModel => "a provider requires at least one model",
             Self::RatioOutOfRange => "rescaling would move a cost ratio out of range",
             Self::Storage => "storage operation failed",
             Self::Timeout => "storage operation timed out",

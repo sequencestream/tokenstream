@@ -33,6 +33,7 @@ A new architectural fork gets an ADR before the architecture document changes. A
 | [0023](./0023-credential-custom-models-over-provider-allowlists.md) | Accepted | Credential custom models over provider model allowlists; default model insertion |
 | [0024](./0024-cost-ratios-against-one-baseline-model.md) | Accepted | Cost ratios against one baseline model, rescaled when the baseline moves |
 | [0025](./0025-application-enforced-references.md) | Accepted | Application-enforced references, identity keys, and ordering columns |
+| [0026](./0026-provider-configuration-tests.md) | Accepted | Required provider models and manual configuration tests |
 
 ## Template
 

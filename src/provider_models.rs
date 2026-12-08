@@ -34,6 +34,7 @@ pub enum ProviderModelServiceError {
     InUse,
     /// Rescaling to the requested baseline would move a ratio out of range.
     RatioOutOfRange,
+    LastModel,
     NoFieldsToUpdate,
     Busy,
     Storage,
@@ -49,6 +50,7 @@ impl fmt::Display for ProviderModelServiceError {
             Self::Limit => "the provider has reached its model limit",
             Self::Baseline => "the baseline model cannot be deleted or re-rated",
             Self::InUse => "provider model is targeted by a credential custom model",
+            Self::LastModel => "a provider requires at least one model",
             Self::RatioOutOfRange => "rescaling would move a cost ratio out of range",
             Self::NoFieldsToUpdate => "the edit named no writable field",
             Self::Busy => "provider model service has no spare capacity",
@@ -200,6 +202,7 @@ pub fn validate_model_name(raw: &str, max_len: usize) -> Option<String> {
 fn map_repository_error(error: RepositoryError) -> ProviderModelServiceError {
     match error {
         RepositoryError::Conflict => ProviderModelServiceError::Conflict,
+        RepositoryError::LastModel => ProviderModelServiceError::LastModel,
         RepositoryError::Limit => ProviderModelServiceError::Limit,
         RepositoryError::NotFound => ProviderModelServiceError::NotFound,
         RepositoryError::Baseline => ProviderModelServiceError::Baseline,

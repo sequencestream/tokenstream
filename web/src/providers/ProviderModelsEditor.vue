@@ -28,6 +28,7 @@ function onInput(index: number, field: 'upstream_model' | 'cost_ratio', event: E
     <div v-for="(row, index) in modelValue.rows" :key="row.id ?? `new-${index}`" class="provider-model">
       <input
         :value="row.upstream_model"
+        required
         maxlength="256"
         :placeholder="t('providerModels.upstream')"
         :aria-label="t('providerModels.ariaUpstream', { index: index + 1 })"
@@ -45,7 +46,7 @@ function onInput(index: number, field: 'upstream_model' | 'cost_ratio', event: E
       <button
         class="button ghost"
         type="button"
-        :disabled="row.is_baseline"
+        :disabled="row.is_baseline || modelValue.rows.length === 1"
         :aria-label="t('providerModels.removeRow', { index: index + 1 })"
         @click="update(removeModelRow(modelValue, index))"
       >{{ t('action.remove') }}</button>

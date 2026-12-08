@@ -87,6 +87,7 @@ test('removing an unsaved row withdraws nothing', () => {
 })
 
 test('blank, duplicate, and malformed rows are refused before any write', () => {
+  assert.deepEqual(planModels(modelsDraftFor([])), { error: 'providerModels.required' })
   assert.deepEqual(planModels(emptyModelsDraft()), { error: 'providerModels.nameRequired' })
   const twice = editModelRow(
     editModelRow(addModelRow(emptyModelsDraft()), 0, 'upstream_model', 'a'),
@@ -105,10 +106,10 @@ test('a settled step is not planned again', () => {
   let draft = modelsDraftFor([stored(1, 'gone', '1')])
   draft = removeModelRow(draft, 0)
   draft = editModelRow(addModelRow(draft), 0, 'upstream_model', 'new')
-  const [withdraw, create] = plan(draft)
-  draft = settleStep(draft, withdraw, null)
-  assert.deepEqual(plan(draft), [create])
+  const [create, withdraw] = plan(draft)
   draft = settleStep(draft, create, stored(7, 'new', '1'))
+  assert.deepEqual(plan(draft), [withdraw])
+  draft = settleStep(draft, withdraw, null)
   assert.deepEqual(plan(draft), [])
   assert.equal(draft.rows[0].id, 7)
 })

@@ -96,6 +96,10 @@ async fn probes_isolate_recover_and_stop_during_maintenance() {
                 endpoint,
                 SecretString::new("upstream-secret"),
                 ProviderStatus::Enabled,
+                vec![(
+                    "initial-model".into(),
+                    tokenstream::domain::CostRatio::BASELINE,
+                )],
             )
             .with_probe(Some(probe)),
         )
@@ -231,6 +235,10 @@ async fn deploy_isolated_gateway() -> IsolatedDeployment {
             format!("http://{}", upstream.address),
             SecretString::new(UPSTREAM_KEY),
             ProviderStatus::Enabled,
+            vec![(
+                "initial-model".into(),
+                tokenstream::domain::CostRatio::BASELINE,
+            )],
         ))
         .await
         .expect("create provider");

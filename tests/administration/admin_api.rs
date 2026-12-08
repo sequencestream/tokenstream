@@ -335,6 +335,7 @@ async fn provider_and_log_endpoints_enforce_redaction_cursor_and_filter_contract
         "name": "primary-openai",
         "protocol_type": "openai",
         "endpoint": "https://api.example.com/base",
+        "models": [{"upstream_model":"initial-model","cost_ratio":"1"}],
         "upstream_api_key": "upstream-secret",
         "status": "enabled",
         "health": {
@@ -739,6 +740,7 @@ async fn accounts_and_credentials_are_role_scoped_and_never_return_a_secret() {
                 "name": "forbidden",
                 "protocol_type": "openai",
                 "endpoint": "https://api.example.com/base",
+                "models": [{"upstream_model":"initial-model","cost_ratio":"1"}],
                 "upstream_api_key": "upstream-secret",
                 "status": "enabled"
             }),
@@ -760,6 +762,7 @@ async fn accounts_and_credentials_are_role_scoped_and_never_return_a_secret() {
                 "name": "primary-openai",
                 "protocol_type": "openai",
                 "endpoint": "https://api.example.com/base",
+                "models": [{"upstream_model":"initial-model","cost_ratio":"1"}],
                 "upstream_api_key": "upstream-secret",
                 "status": "enabled"
             }),
@@ -1025,6 +1028,7 @@ async fn edit_fixture() -> EditFixture {
                     "name": format!("edit-provider-{number}"),
                     "protocol_type": "openai",
                     "endpoint": format!("https://provider-{number}.example.com/base"),
+                    "models": [{"upstream_model":"initial-model","cost_ratio":"1"}],
                     "upstream_api_key": "upstream-secret",
                     "status": "enabled"
                 }),
@@ -1604,6 +1608,7 @@ async fn create_provider(
                 "name": name,
                 "protocol_type": "openai",
                 "endpoint": "https://api.example.com",
+                "models": [{"upstream_model":"initial-model","cost_ratio":"1"}],
                 "upstream_api_key": "upstream-secret",
                 "status": "enabled"
             }),
@@ -1614,6 +1619,82 @@ async fn create_provider(
     .await;
     assert_eq!(status, StatusCode::CREATED, "{provider}");
     provider["id"].as_i64().expect("provider ID")
+}
+
+#[tokio::test]
+async fn provider_config_requires_models_and_pins_saved_test_keys_to_their_endpoint() {
+    let (api, _, _directory) = api(Duration::from_secs(60)).await;
+    let (cookie, csrf) = sign_in(&api).await;
+    let mut draft = json!({"name":"draft","protocol_type":"openai","endpoint":"https://example.org","upstream_api_key":"secret","status":"enabled","models":[]});
+    for models in [
+        json!([]),
+        json!([{"upstream_model":"a","cost_ratio":"1"},{"upstream_model":"b","cost_ratio":"0"}]),
+    ] {
+        draft["models"] = models;
+        let (status, _, _) = send(
+            &api,
+            request(
+                Method::POST,
+                "/admin/api/providers",
+                draft.clone(),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    draft["models"] = json!([{"upstream_model":"a","cost_ratio":"1"}]);
+    let (status, _, saved) = send(
+        &api,
+        request(
+            Method::POST,
+            "/admin/api/providers",
+            draft,
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = saved["id"].as_i64().unwrap();
+    let models = format!("/admin/api/providers/{id}/models");
+    let (_, _, listed) = send(
+        &api,
+        request(Method::GET, &models, Value::Null, Some(&cookie), None),
+    )
+    .await;
+    let model_id = listed["items"][0]["id"].as_i64().unwrap();
+    let (status, _, error) = send(
+        &api,
+        request(
+            Method::DELETE,
+            &format!("{models}/{model_id}"),
+            Value::Null,
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"]["code"], "provider_model_required");
+
+    let test = json!({"provider_id":id,"endpoint":"https://other.example.org","protocol_type":"openai","model":"a"});
+    let path = "/admin/api/providers/test-model";
+    let (status, _, _) = send(
+        &api,
+        request(Method::POST, path, test.clone(), Some(&cookie), Some(&csrf)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, password) = create_user(&api, &cookie, &csrf, "regular").await;
+    let (user, token) = sign_in_as(&api, "regular", &password).await;
+    let (status, _, _) = send(
+        &api,
+        request(Method::POST, path, test, Some(&user), Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -1717,7 +1798,7 @@ async fn provider_models_are_administrator_writes_and_rescale_with_the_baseline(
         .iter()
         .map(|item| item["upstream_model"].as_str().expect("name").to_owned())
         .collect();
-    assert_eq!(names, ["gpt-5.2-mini", "gpt-5.2"]);
+    assert_eq!(names, ["initial-model", "gpt-5.2-mini", "gpt-5.2"]);
 
     // A model is addressed under its own provider only.
     let (status, _, body) = send(
@@ -1795,8 +1876,8 @@ async fn provider_models_are_administrator_writes_and_rescale_with_the_baseline(
         request(Method::GET, &models, Value::Null, Some(&admin_cookie), None),
     )
     .await;
-    assert_eq!(listed["items"][0]["cost_ratio"], "0.25");
-    assert_eq!(listed["items"][1]["is_baseline"], true);
+    assert_eq!(listed["items"][1]["cost_ratio"], "0.25");
+    assert_eq!(listed["items"][2]["is_baseline"], true);
 
     for (method, body, code) in [
         (Method::DELETE, Value::Null, "provider_model_baseline"),
@@ -2022,6 +2103,7 @@ async fn credential_debug_changes_admission_without_rerouting_or_persisting() {
                     "name": name,
                     "protocol_type": "openai",
                     "endpoint": "https://api.example.com/base",
+                    "models": [{"upstream_model":"initial-model","cost_ratio":"1"}],
                     "upstream_api_key": secret,
                     "status": "enabled"
                 }),

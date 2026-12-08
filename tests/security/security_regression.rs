@@ -66,6 +66,10 @@ async fn security_gate_keeps_secrets_out_and_closes_new_access_after_policy_chan
             "https://api.example.com/base".to_owned(),
             SecretString::new(UPSTREAM_SECRET),
             ProviderStatus::Enabled,
+            vec![(
+                "initial-model".into(),
+                tokenstream::domain::CostRatio::BASELINE,
+            )],
         ))
         .await
         .expect("create provider");

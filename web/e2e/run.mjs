@@ -11,6 +11,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
+import { createServer as createHttpServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
@@ -209,6 +210,36 @@ async function createProvider(page, name, models = [[UPSTREAM_MODEL, '2.5']]) {
     if (index > 0) await dialog.getByRole('button', { name: 'Add model' }).click()
     await dialog.getByLabel(`Upstream model ${index + 1}`).fill(model)
     await dialog.getByLabel(`Cost ratio ${index + 1}`).fill(ratio)
+  }
+  if (models.length > 1) {
+    const received = []
+    const server = createHttpServer(async (request, response) => {
+      let body = ''
+      for await (const chunk of request) body += chunk
+      const model = JSON.parse(body).model
+      received.push([request.url, model])
+      const validKey = request.headers.authorization === 'Bearer upstream-secret'
+      const status = validKey ? (model === UPSTREAM_MODEL ? 200 : 403) : 401
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(status === 200 ? { choices: [{ message: { content: 'OK' } }] } : {}))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const endpoint = dialog.getByPlaceholder('https://api.example.com')
+      await endpoint.fill(`http://127.0.0.1:${server.address().port}`)
+      await dialog.getByRole('button', { name: 'Test models' }).click()
+      await dialog.getByText(`${UPSTREAM_MODEL} · Passed`, { exact: false }).waitFor()
+      await dialog.getByText('browser-extra · Access denied', { exact: false }).waitFor()
+      await dialog.getByLabel('Upstream API key').fill('wrong')
+      await dialog.getByRole('button', { name: 'Test models' }).click()
+      await dialog.getByText('Every model returned HTTP 401.', { exact: false }).waitFor()
+      const expected = models.map(([model]) => ['/v1/chat/completions', model])
+      assert.deepEqual(received, [...expected, ...expected])
+      await dialog.getByLabel('Upstream API key').fill('upstream-secret')
+      await endpoint.fill('https://api.example.com')
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+    }
   }
   await dialog.getByRole('button', { name: 'Create provider' }).click()
   await page.getByRole('status').filter({ hasText: 'Provider created.' }).waitFor()
@@ -493,6 +524,9 @@ async function runSuite(browser, origin, label) {
     await page.getByRole('button', { name: 'Create credential' }).click()
     const rejectedDialog = page.getByRole('dialog', { name: 'Issue credential' })
     await rejectedDialog.getByPlaceholder('ci').fill(`${keyName}-rejected`)
+    await rejectedDialog.getByRole('button', { name: 'Submit', exact: true }).click()
+    assert.equal(await rejectedDialog.locator('input:invalid').count(), 1)
+    assert.equal(await rejectedDialog.locator('select:invalid').count(), 1)
     await nameCodingModel(rejectedDialog, providerName)
     await rejectedDialog.getByLabel('Max concurrent requests').fill('0')
     await rejectedDialog.getByRole('button', { name: 'Submit', exact: true }).click()
@@ -512,20 +546,39 @@ async function runSuite(browser, origin, label) {
       createdCredential,
     )
 
-    page.once('dialog', (dialog) => dialog.accept())
-    await page
+    const rotateButton = page
       .getByRole('row')
       .filter({ has: page.getByRole('cell', { name: editedKeyName, exact: true }) })
       .getByRole('button', { name: 'Rotate credential' })
-      .click()
-    await page.getByRole('heading', { name: `New credential for ${editedKeyName}` }).waitFor()
-    const rotatedCredential = (await page.locator('.credential-card code').innerText()).trim()
+    const confirmation = page.getByRole('dialog', { name: 'Rotate credential', exact: true })
+    let rotations = 0
+    page.on('request', request => {
+      if (request.method() === 'POST' && request.url().endsWith(':rotate')) rotations++
+    })
+    await rotateButton.click()
+    await confirmation.getByText(`Rotate the credential for ${editedKeyName}? The old credential stops working immediately.`,
+      { exact: true }).waitFor()
+    await confirmation.getByRole('button', { name: 'Cancel' }).click()
+    await confirmation.waitFor({ state: 'hidden' })
+    await rotateButton.click()
+    await page.keyboard.press('Escape')
+    await confirmation.waitFor({ state: 'hidden' })
+    assert.equal(rotations, 0)
+    await rotateButton.click()
+    await confirmation.getByRole('button', { name: 'Confirm rotation' }).click()
+    const rotationResult = page.getByRole('dialog', { name: `New credential for ${editedKeyName}` })
+    await rotationResult.waitFor()
+    assert.equal(rotations, 1)
+    const rotatedCredential = (await rotationResult.locator('code').innerText()).trim()
     assert.notEqual(rotatedCredential, createdCredential)
     assert.deepEqual(await storedCredentialTraces(page, rotatedCredential), {
       local: false,
       session: false,
     })
     await page.getByRole('button', { name: 'I have stored it' }).click()
+
+    await rotationResult.waitFor({ state: 'detached' })
+    assert.equal(await page.getByText(rotatedCredential, { exact: true }).count(), 0)
 
     // A regular user manages only its own credentials, so it never sees the
     // administrator-only views.

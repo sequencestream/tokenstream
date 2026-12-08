@@ -84,6 +84,8 @@ export function isCostRatio(text: string): boolean {
  */
 export function planModels(draft: ModelsDraft): { value: ModelStep[] } | { error: MessagePath } {
   const names = draft.rows.map((row) => row.upstream_model.trim())
+  if (!names.length) return { error: 'providerModels.required' }
+  if (names.length > 200) return { error: 'providerModels.limit' }
   if (names.some((name) => name === '')) return { error: 'providerModels.nameRequired' }
   if (names.some((name) => name.length > MAX_UPSTREAM_MODEL_LEN)) return { error: 'providerModels.nameTooLong' }
   if (new Set(names).size !== names.length) return { error: 'providerModels.duplicate' }
@@ -104,6 +106,10 @@ export function planModels(draft: ModelsDraft): { value: ModelStep[] } | { error
     }
     if (Object.keys(change).length > 0) steps.push({ kind: 'update', index, id: row.id, change })
   })
+  if (draft.withdrawn.length && draft.rows.every((row) => row.id === null)) {
+    const first = steps.splice(draft.withdrawn.length, 1)[0]
+    steps.splice(draft.withdrawn.length - 1, 0, first)
+  }
   return { value: steps }
 }
 

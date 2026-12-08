@@ -66,6 +66,10 @@ fn create_request(name: &str) -> CreateProviderRequest {
         "https://api.openai.example/v1".to_owned(),
         SecretString::new(UPSTREAM_KEY),
         ProviderStatus::Enabled,
+        vec![(
+            "initial-model".into(),
+            tokenstream::domain::CostRatio::BASELINE,
+        )],
     )
 }
 

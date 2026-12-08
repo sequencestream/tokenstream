@@ -276,15 +276,14 @@ class Run:
                 for protocol, endpoint_key in [('openai', 'DEEPSEEK_OPENAI_URL'), ('anthropic', 'DEEPSEEK_ANTHROPIC_URL')]:
                     provider = json.loads(control('/admin/api/providers', {'name': protocol, 'protocol_type': protocol,
                         'endpoint': config[endpoint_key].rstrip('/'), 'upstream_api_key': config['DEEPSEEK_API_KEY'],
+                        'models': [{'upstream_model': name, 'cost_ratio': '1'} for name in (config['DEEPSEEK_MODEL'], NONEXISTENT_MODEL)],
                         'status': 'enabled'}, auth, expected=201)['body'])
                     # Each upstream name is allowed and exposed under the same custom
                     # name, so bodies reach DeepSeek unchanged. The nonexistent model
                     # is allowed too, so its rejection comes from the upstream.
                     models = []
-                    for upstream_model in (config['DEEPSEEK_MODEL'], NONEXISTENT_MODEL):
-                        allowed = json.loads(control(f"/admin/api/providers/{provider['id']}/models",
-                            {'upstream_model': upstream_model, 'cost_ratio': '1'}, auth, expected=201)['body'])
-                        models.append({'name': upstream_model, 'is_default': not models,
+                    for allowed in json.loads(control(f"/admin/api/providers/{provider['id']}/models", headers=auth, method='GET')['body'])['items']:
+                        models.append({'name': allowed['upstream_model'], 'is_default': not models,
                                        'provider_model_ids': [allowed['id']]})
                     keys[protocol] = json.loads(control('/admin/api/api-keys', {'name': protocol, 'account_id': owner,
                         'provider_ids': [provider['id']], 'default_provider_id': provider['id'], 'status': 'enabled',

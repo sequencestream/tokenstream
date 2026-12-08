@@ -145,6 +145,7 @@ export async function startGateway({ databasePath, environment = {} }) {
         protocol_type: protocolType,
         endpoint,
         upstream_api_key: upstreamApiKey,
+        models: [{ upstream_model: COMPAT_MODEL, cost_ratio: "1" }],
         status: "enabled",
       }),
       auth,
@@ -155,12 +156,12 @@ export async function startGateway({ databasePath, environment = {} }) {
     // same upstream name, so every forwarded body is the body the client sent.
     const allowed = await request(
       adminPort,
-      "POST",
+      "GET",
       `/admin/api/providers/${providerId}/models`,
-      JSON.stringify({ upstream_model: COMPAT_MODEL, cost_ratio: "1" }),
+      undefined,
       auth,
     );
-    if (allowed.status !== 201) throw new Error(`model allowlisting failed: ${allowed.text}`);
+    if (allowed.status !== 200) throw new Error(`model allowlisting failed: ${allowed.text}`);
     const issued = await request(
       adminPort,
       "POST",
@@ -172,7 +173,7 @@ export async function startGateway({ databasePath, environment = {} }) {
         default_provider_id: providerId,
         status: "enabled",
         models: [
-          { name: COMPAT_MODEL, is_default: true, provider_model_ids: [JSON.parse(allowed.text).id] },
+          { name: COMPAT_MODEL, is_default: true, provider_model_ids: [JSON.parse(allowed.text).items[0].id] },
         ],
       }),
       auth,

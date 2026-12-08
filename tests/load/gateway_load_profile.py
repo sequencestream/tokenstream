@@ -391,6 +391,7 @@ def authenticate(admin_port, name='admin', password='test-admin'):
 def create_provider(admin_port, auth, name, endpoint):
     body = json.dumps({
         'name': name, 'protocol_type': 'openai', 'endpoint': endpoint,
+        'models': [{'upstream_model': TEST_MODEL, 'cost_ratio': '1'}],
         'upstream_api_key': 'upstream-secret', 'status': 'enabled',
     }).encode()
     status, _, response = exchange(admin_port, 'POST', '/admin/api/providers', body, auth)
@@ -402,6 +403,7 @@ def create_limited_provider(admin_port, auth, name, endpoint, concurrency, rate)
     """A provider that carries its own admission bounds."""
     body = json.dumps({
         'name': name, 'protocol_type': 'openai', 'endpoint': endpoint,
+        'models': [{'upstream_model': TEST_MODEL, 'cost_ratio': '1'}],
         'upstream_api_key': 'upstream-secret', 'status': 'enabled',
         'max_concurrent_requests': concurrency, 'max_requests_per_second': rate,
     }).encode()
@@ -412,11 +414,9 @@ def create_limited_provider(admin_port, auth, name, endpoint, concurrency, rate)
 
 def custom_models(admin_port, auth, provider_id):
     """Allows the test model on a provider and names it as the only custom model."""
-    body = json.dumps({'upstream_model': TEST_MODEL, 'cost_ratio': '1'}).encode()
-    status, _, response = exchange(
-        admin_port, 'POST', f'/admin/api/providers/{provider_id}/models', body, auth)
-    assert status == 201, (status, response)
-    model_id = json.loads(response)['id']
+    status, _, response = exchange(admin_port, 'GET', f'/admin/api/providers/{provider_id}/models', headers=auth)
+    assert status == 200, response
+    model_id = json.loads(response)['items'][0]['id']
     return [{'name': TEST_MODEL, 'is_default': True, 'provider_model_ids': [model_id]}]
 
 

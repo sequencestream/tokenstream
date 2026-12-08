@@ -54,6 +54,10 @@ async fn providers(database: &SqliteDatabase, count: i64) -> Vec<ProviderId> {
                 format!("https://provider-{number}.example.com/base"),
                 SecretString::new("sk-upstream"),
                 ProviderStatus::Enabled,
+                vec![(
+                    "initial-model".into(),
+                    tokenstream::domain::CostRatio::BASELINE,
+                )],
             ))
             .await
             .expect("create a provider");

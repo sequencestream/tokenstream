@@ -14,8 +14,8 @@ use url::Url;
 
 use crate::crypto::SecretCipher;
 use crate::domain::{
-    ProtocolType, Provider, ProviderAdmission, ProviderHealthState, ProviderId, ProviderProbe,
-    ProviderStatus, SecretString,
+    CostRatio, ProtocolType, Provider, ProviderAdmission, ProviderHealthState, ProviderId,
+    ProviderProbe, ProviderStatus, SecretString,
 };
 use crate::persistence::{
     HealthOutcome, NewProvider, ProviderListRequest, ProviderPage, ProviderRepository,
@@ -34,6 +34,7 @@ pub const MAX_UPSTREAM_API_KEY_LEN: usize = 8192;
 /// The upstream API key is a write-only value: it is encrypted before storage
 /// and never appears in the stored record or the creation result.
 pub struct CreateProviderRequest {
+    models: Vec<(String, CostRatio)>,
     name: String,
     protocol_type: ProtocolType,
     endpoint: String,
@@ -50,8 +51,10 @@ impl CreateProviderRequest {
         endpoint: String,
         upstream_api_key: SecretString,
         status: ProviderStatus,
+        models: Vec<(String, CostRatio)>,
     ) -> Self {
         Self {
+            models,
             name,
             protocol_type,
             endpoint,
@@ -193,6 +196,8 @@ pub enum ProviderServiceError {
     InsecureEndpoint,
     /// The upstream API key is empty, too long, or contains control characters.
     InvalidUpstreamApiKey,
+    InvalidModels,
+    DuplicateModel,
     /// An admission bound is zero or beyond the accepted ceiling.
     InvalidAdmissionBound,
     /// Compute or database capacity for this change is exhausted.
@@ -217,6 +222,8 @@ pub enum ProviderServiceError {
 impl fmt::Display for ProviderServiceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::InvalidModels => "configure one to 200 models with valid names",
+            Self::DuplicateModel => "allowed model names must be unique",
             Self::InvalidName => "provider name is invalid",
             Self::InvalidEndpoint => "provider endpoint is invalid",
             Self::InsecureEndpoint => "provider endpoint must use HTTPS",
@@ -501,6 +508,25 @@ where
         let endpoint = validate_endpoint(&request.endpoint, self.allow_insecure_endpoints)?;
         validate_upstream_api_key(&request.upstream_api_key)?;
 
+        if request.models.is_empty()
+            || request.models.len() > crate::persistence::MAX_PROVIDER_MODELS
+        {
+            return Err(ProviderServiceError::InvalidModels);
+        }
+        let mut models = Vec::with_capacity(request.models.len());
+        let mut names = std::collections::HashSet::new();
+        for (raw, ratio) in request.models {
+            let name = crate::provider_models::validate_model_name(
+                &raw,
+                crate::provider_models::MAX_UPSTREAM_MODEL_NAME_LEN,
+            )
+            .ok_or(ProviderServiceError::InvalidModels)?;
+            if !names.insert(name.clone()) {
+                return Err(ProviderServiceError::DuplicateModel);
+            }
+            models.push((name, ratio));
+        }
+
         let upstream_api_key_ciphertext = self
             .cipher
             .encrypt(&request.upstream_api_key)
@@ -515,7 +541,8 @@ where
             Utc::now(),
         )
         .with_admission(request.admission)
-        .with_probe(request.probe);
+        .with_probe(request.probe)
+        .with_models(models);
         self.repository
             .create(new_provider)
             .await
@@ -657,7 +684,7 @@ fn validate_name(raw: &str) -> Result<String, ProviderServiceError> {
     Ok(name.to_owned())
 }
 
-fn validate_upstream_api_key(key: &SecretString) -> Result<(), ProviderServiceError> {
+pub(crate) fn validate_upstream_api_key(key: &SecretString) -> Result<(), ProviderServiceError> {
     let value = key.expose();
     if value.is_empty()
         || value.len() > MAX_UPSTREAM_API_KEY_LEN
@@ -668,7 +695,10 @@ fn validate_upstream_api_key(key: &SecretString) -> Result<(), ProviderServiceEr
     Ok(())
 }
 
-fn validate_endpoint(raw: &str, allow_insecure: bool) -> Result<Url, ProviderServiceError> {
+pub(crate) fn validate_endpoint(
+    raw: &str,
+    allow_insecure: bool,
+) -> Result<Url, ProviderServiceError> {
     let endpoint = Url::parse(raw).map_err(|_| ProviderServiceError::InvalidEndpoint)?;
     let scheme = endpoint.scheme();
     if scheme != "http" && scheme != "https" {
@@ -778,6 +808,7 @@ mod tests {
             "https://api.example.com?token=hidden".to_owned(),
             SecretString::new("sk-secret"),
             ProviderStatus::Enabled,
+            vec![("initial-model".into(), CostRatio::BASELINE)],
         );
         let rendered = format!("{request:?}");
         assert!(rendered.contains("primary"));

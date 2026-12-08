@@ -620,6 +620,10 @@ async fn startup_recovers_pending_master_keys_before_binding_and_rejects_unrelat
                     "https://upstream.example".to_owned(),
                     SecretString::new("upstream-recovery-secret"),
                     ProviderStatus::Enabled,
+                    vec![(
+                        "initial-model".into(),
+                        tokenstream::domain::CostRatio::BASELINE,
+                    )],
                 ))
                 .await
                 .unwrap()

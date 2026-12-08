@@ -80,8 +80,8 @@ test('the providers reached follow the order targets are first chosen', () => {
   assert.deepEqual(targetedProviders(addModel([]), providerOf), [])
 })
 
-test('a write keeps target order, skips unchosen rows, and trims names', () => {
-  const read = readModels(addTarget(renameModel(drafts(), 1, '  prose  '), 1), providerOf)
+test('a write keeps target order and trims names', () => {
+  const read = readModels(renameModel(drafts(), 1, '  prose  '), providerOf)
   assert.deepEqual(read, {
     value: [
       { name: 'coding', is_default: true, provider_model_ids: [11, 21] },
@@ -94,6 +94,7 @@ test('the page refuses what the server would refuse', () => {
   assert.deepEqual(readModels([], providerOf), { error: 'models.required' })
   assert.deepEqual(readModels(renameModel(drafts(), 0, ' '), providerOf), { error: 'models.nameRequired' })
   assert.deepEqual(readModels(renameModel(drafts(), 1, 'coding '), providerOf), { error: 'models.duplicate' })
+  assert.deepEqual(readModels(addTarget(drafts(), 1), providerOf), { error: 'models.targetRequired' })
   const twoDefaults = drafts().map((draft) => ({ ...draft, is_default: true }))
   assert.deepEqual(readModels(twoDefaults, providerOf), { error: 'models.oneDefault' })
   assert.deepEqual(readModels(setTarget(drafts(), 1, 0, null), providerOf), { error: 'models.targetRequired' })

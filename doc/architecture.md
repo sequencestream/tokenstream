@@ -332,14 +332,15 @@ The create and rotate responses include a one-time field, and later reads omit i
 | Method and path | Purpose |
 | --- | --- |
 | `GET /admin/api/providers?after_id=&limit=` | List redacted provider summaries by increasing ID |
-| `POST /admin/api/providers` | Create a provider |
+| `POST /admin/api/providers` | Create a provider with one to 200 allowed models in one transaction |
+| `POST /admin/api/providers/test-model` | Test one draft model with one authenticated completion |
 | `GET /admin/api/providers/{id}` | Read redacted provider configuration |
 | `PATCH /admin/api/providers/{id}` | Change name, endpoint, upstream key, status, admission bounds, or health configuration |
 | `DELETE /admin/api/providers/{id}` | Delete an unreferenced provider; otherwise return `409` |
 | `PUT /admin/api/providers/{id}/maintenance` | Enter manual maintenance |
 | `DELETE /admin/api/providers/{id}/maintenance` | Leave manual maintenance |
 
-Provider writes are administrator only.
+Provider writes and model tests are administrator only. The test accepts the endpoint, protocol type, model, and either an upstream API key or the provider ID for a saved key at its stored endpoint and protocol. The response reports the outcome and upstream HTTP status when available. The console runs these checks sequentially under [ADR 0026](./adr/0026-provider-configuration-tests.md). Withdrawing the final model returns `409 provider_model_required`.
 
 Create request:
 
@@ -349,6 +350,7 @@ Create request:
   "protocol_type": "openai",
   "endpoint": "https://api.openai.com",
   "upstream_api_key": "secret",
+  "models": [{"upstream_model": "gpt-4o", "cost_ratio": "1"}],
   "status": "enabled"
 }
 ```

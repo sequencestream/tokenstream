@@ -21,6 +21,7 @@
   - Provider configuration — Manage shared upstream connections as an administrator.
     - Provider lifecycle — Create, list, inspect, edit, enable, disable, and delete unreferenced providers; create, details, and edit are dialogs, and one dialog sets a provider together with its allowed models.
     - Endpoint and upstream key — Configure the protocol, base endpoint, and replaceable upstream API key.
+    - Test models — Send one completion per configured model in order and see each result before saving.
     - Restricted deletion — Preserve providers referenced by credentials, request logs, or the cost baseline.
   - Model allowlists and cost ratios — Control which upstream models each provider serves.
     - Allowed models — Allow, rename, and withdraw up to 200 upstream models per provider; unlisted models are unreachable.

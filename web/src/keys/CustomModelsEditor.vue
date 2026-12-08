@@ -50,6 +50,7 @@ function onTarget(index: number, row: number, value: string) {
       <div class="custom-model-head">
         <input
           :value="draft.name"
+          required
           maxlength="128"
           :placeholder="t('models.name')"
           :aria-label="t('models.name')"
@@ -68,12 +69,14 @@ function onTarget(index: number, row: number, value: string) {
         <button
           class="button ghost"
           type="button"
+          :disabled="modelValue.length === 1"
           :aria-label="t('models.removeNamed', { name: label(draft) })"
           @click="update(removeModel(modelValue, index))"
         >{{ t('models.remove') }}</button>
       </div>
       <div v-for="(target, row) in draft.targets" :key="row" class="custom-model-target">
         <select
+          required
           :value="target ?? ''"
           :aria-label="t('models.targetFor', { name: label(draft), index: row + 1 })"
           @change="onTarget(index, row, ($event.target as HTMLSelectElement).value)"
@@ -88,6 +91,7 @@ function onTarget(index: number, row: number, value: string) {
         <button
           class="button ghost"
           type="button"
+          :disabled="draft.targets.length === 1"
           :aria-label="t('models.removeTarget', { name: label(draft), index: row + 1 })"
           @click="update(removeTarget(modelValue, index, row))"
         >{{ t('action.remove') }}</button>

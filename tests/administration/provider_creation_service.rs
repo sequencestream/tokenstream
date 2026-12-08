@@ -38,6 +38,10 @@ fn request(name: &str, endpoint: &str, upstream_key: &str) -> CreateProviderRequ
         endpoint.to_owned(),
         SecretString::new(upstream_key),
         ProviderStatus::Enabled,
+        vec![(
+            "initial-model".into(),
+            tokenstream::domain::CostRatio::BASELINE,
+        )],
     )
 }
 

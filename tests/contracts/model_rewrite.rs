@@ -173,6 +173,10 @@ async fn deploy_with_idle(idle_ms: u64) -> Deployment {
             endpoint.clone(),
             SecretString::new(UPSTREAM_KEY),
             ProviderStatus::Enabled,
+            vec![(
+                "initial-model".into(),
+                tokenstream::domain::CostRatio::BASELINE,
+            )],
         ))
         .await
         .expect("create the first provider")
@@ -184,6 +188,10 @@ async fn deploy_with_idle(idle_ms: u64) -> Deployment {
             endpoint,
             SecretString::new(UPSTREAM_KEY),
             ProviderStatus::Enabled,
+            vec![(
+                "initial-model".into(),
+                tokenstream::domain::CostRatio::BASELINE,
+            )],
         ))
         .await
         .expect("create the second provider")

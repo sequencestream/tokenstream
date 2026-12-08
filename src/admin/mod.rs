@@ -414,6 +414,13 @@ where
                 _ => method_not_allowed(),
             };
         }
+        if path == "/admin/api/providers/test-model" {
+            return match method {
+                _ if !principal.is_admin() => forbidden(),
+                Method::POST => self.test_provider_model(request).await,
+                _ => method_not_allowed(),
+            };
+        }
         if path == "/admin/api/providers" {
             return match method {
                 Method::GET => self.list_providers(request.uri().query()).await,
@@ -1355,14 +1362,112 @@ where
         }
     }
 
-    async fn create_provider<B>(&self, request: Request<B>) -> Response<ApiBody>
+    async fn test_provider_model<B>(&self, request: Request<B>) -> Response<ApiBody>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let Ok(input) =
-            read_json::<_, CreateProviderBody>(request.into_body(), self.current_body_timeout())
+            read_json::<_, TestProviderModelBody>(request.into_body(), self.current_body_timeout())
                 .await
+        else {
+            return invalid_input("Invalid model test.");
+        };
+        let Some(protocol) = parse_protocol(&input.protocol_type) else {
+            return invalid_input("Invalid provider protocol.");
+        };
+        let Some(model) = crate::provider_models::validate_model_name(
+            &input.model,
+            crate::provider_models::MAX_UPSTREAM_MODEL_NAME_LEN,
+        ) else {
+            return invalid_input("Invalid model name.");
+        };
+        let endpoint = match crate::providers::validate_endpoint(
+            &input.endpoint,
+            self.providers.allows_insecure_endpoints(),
+        ) {
+            Ok(url) => url,
+            Err(error) => return self.provider_error(error),
+        };
+        let key = if let Some(raw) = input.upstream_api_key {
+            let key = SecretString::new(raw);
+            if let Err(error) = crate::providers::validate_upstream_api_key(&key) {
+                return self.provider_error(error);
+            }
+            key
+        } else {
+            let Some(id) = input
+                .provider_id
+                .and_then(|id| ProviderId::try_from(id).ok())
+            else {
+                return invalid_input("Enter an upstream API key.");
+            };
+            let _reader = match self.providers.cipher().secret_reader() {
+                Ok(reader) => reader,
+                Err(crate::crypto::CipherError::Busy) => {
+                    return self.provider_error(ProviderServiceError::Busy);
+                }
+                Err(_) => return self.provider_error(ProviderServiceError::Cipher),
+            };
+            let provider = match self.providers.get(id).await {
+                Ok(provider) => provider,
+                Err(error) => return self.provider_error(error),
+            };
+            if provider.endpoint() != &endpoint || provider.protocol_type() != protocol {
+                return invalid_input(
+                    "Enter an upstream API key to test a changed endpoint or protocol.",
+                );
+            }
+            match self
+                .providers
+                .cipher()
+                .decrypt(provider.upstream_api_key_ciphertext())
+            {
+                Ok(key) => key,
+                Err(_) => return self.provider_error(ProviderServiceError::Cipher),
+            }
+        };
+        let result = crate::debug_chat::complete(
+            &endpoint,
+            protocol,
+            &key,
+            &model,
+            &[ChatTurn {
+                role: ChatRole::User,
+                content: "Reply with OK.".into(),
+            }],
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        )
+        .await;
+        let outcome = match (result.status, result.reply.is_some()) {
+            (_, true) => "ok",
+            (Some(401), _) => "unauthorized",
+            (Some(403), _) => "forbidden",
+            (Some(404), _) => "missing",
+            (Some(429), _) => "limited",
+            (Some(200..=299), _) => "invalidReply",
+            (Some(_), _) => "upstreamError",
+            (None, _) if result.error.as_deref() == Some("timed_out") => "timeout",
+            (None, _) => "connectionFailed",
+        };
+        json_response(
+            StatusCode::OK,
+            &serde_json::json!({"outcome": outcome, "status": result.status}),
+        )
+    }
+
+    async fn create_provider<B>(&self, request: Request<B>) -> Response<ApiBody>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let Ok(input) = read_json_limited::<_, CreateProviderBody>(
+            request.into_body(),
+            self.current_body_timeout(),
+            128 * 1024,
+        )
+        .await
         else {
             return invalid_input("Invalid provider configuration.");
         };
@@ -1394,12 +1499,20 @@ where
             },
             None => None,
         };
+        let mut models = Vec::with_capacity(input.models.len());
+        for model in input.models {
+            let Some(ratio) = model.cost_ratio.parse() else {
+                return invalid_input("Invalid cost ratio.");
+            };
+            models.push((model.upstream_model, ratio));
+        }
         let request = CreateProviderRequest::new(
             input.name,
             protocol_type,
             input.endpoint,
             SecretString::new(input.upstream_api_key),
             status,
+            models,
         )
         .with_admission(admission)
         .with_probe(probe);
@@ -1727,6 +1840,12 @@ where
 
     fn provider_error(&self, error: ProviderServiceError) -> Response<ApiBody> {
         match error {
+            ProviderServiceError::InvalidModels => {
+                invalid_input("Configure one to 200 models with valid names.")
+            }
+            ProviderServiceError::DuplicateModel => {
+                self.provider_model_error(ProviderModelServiceError::Conflict)
+            }
             ProviderServiceError::InvalidName
             | ProviderServiceError::InvalidEndpoint
             | ProviderServiceError::InsecureEndpoint
@@ -1788,6 +1907,11 @@ where
                 StatusCode::CONFLICT,
                 "provider_model_conflict",
                 "The provider already allows a model with this name.",
+            ),
+            ProviderModelServiceError::LastModel => api_error(
+                StatusCode::CONFLICT,
+                "provider_model_required",
+                "A provider requires at least one model.",
             ),
             ProviderModelServiceError::Limit => api_error(
                 StatusCode::CONFLICT,
@@ -2080,7 +2204,18 @@ struct CostBaselineBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TestProviderModelBody {
+    provider_id: Option<i64>,
+    endpoint: String,
+    protocol_type: String,
+    upstream_api_key: Option<String>,
+    model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateProviderBody {
+    models: Vec<CreateProviderModelBody>,
     name: String,
     protocol_type: String,
     endpoint: String,
@@ -2347,7 +2482,16 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     T: for<'de> Deserialize<'de>,
 {
-    let bytes = tokio::time::timeout(deadline, Limited::new(body, MAX_ADMIN_BODY_BYTES).collect())
+    read_json_limited(body, deadline, MAX_ADMIN_BODY_BYTES).await
+}
+
+async fn read_json_limited<B, T>(body: B, deadline: Duration, limit: usize) -> Result<T, ()>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    T: for<'de> Deserialize<'de>,
+{
+    let bytes = tokio::time::timeout(deadline, Limited::new(body, limit).collect())
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?

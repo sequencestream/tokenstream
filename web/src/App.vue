@@ -26,6 +26,7 @@ import { emptyLogFilters, logFiltersChanged, type LogFilterValues } from './logs
 import { loadLogs, type LogPage } from './logs/list.ts'
 import { emptyProviderPage, loadProviders, type ProviderPage } from './providers/list.ts'
 import { emptyModelsDraft, modelsDraftFor, planModels, settleStep } from './providers/form.ts'
+import type { ModelTestResult } from './api/client.ts'
 import ProviderModelsEditor from './providers/ProviderModelsEditor.vue'
 import { loadSettings } from './settings/list.ts'
 import { useAdminSession, type ActionFailure } from './session/useAdminSession.ts'
@@ -58,6 +59,11 @@ const accountPage = ref<AccountPage>({ ...emptyAccountPage })
 const providerModels = ref<Record<number, ProviderModel[]>>({})
 const costBaseline = ref<ProviderModel | null>(null)
 const baselineDraft = ref<number | null>(null)
+const rotationDialog = ref<HTMLDialogElement | null>(null)
+const rotationTarget = ref<Pick<ApiKey, 'id' | 'name'> | null>(null)
+const rotatedSecretDialog = ref<HTMLDialogElement | null>(null)
+const rotationResult = ref(false)
+const rotationCopied = ref(false)
 const oneTimeSecret = ref<string | null>(null)
 const oneTimeAction = ref<PageCopy | null>(null)
 const oneTimePassword = ref<string | null>(null)
@@ -84,10 +90,7 @@ function failureCopy(failure: ActionFailure): PageCopy {
   }
 }
 
-/**
- * The provider the dialog creates or edits. `id` is null until the provider is
- * stored, so a save that created it and then failed on a model resumes as an edit.
- */
+/** A new provider starts with one required model row. */
 function emptyProviderForm() {
   return {
     id: null as number | null,
@@ -105,6 +108,56 @@ function emptyProviderForm() {
 const providerForm = reactive(emptyProviderForm())
 const providerDialog = ref<HTMLDialogElement | null>(null)
 const providerDialogOpen = ref(false)
+const modelTestResults = ref<Array<ModelTestResult & { model: string }>>([])
+const testingModel = ref('')
+let testController: AbortController | null = null
+watch(() => [providerDialogOpen.value, providerForm.endpoint, providerForm.protocol_type, providerForm.upstream_api_key, providerForm.models], () => {
+  testController?.abort()
+  testController = null
+  testingModel.value = ''
+  modelTestResults.value = []
+}, { flush: 'sync' })
+
+async function testProviderModels() {
+  if (testController || busy.value) return
+  clearFeedback()
+  const plan = planModels(providerForm.models)
+  if ('error' in plan) {
+    errorMessage.value = page(plan.error)
+    return
+  }
+  if (!providerForm.endpoint || (!providerForm.upstream_api_key && providerForm.id === null)) {
+    errorMessage.value = page('providerModels.connectionRequired')
+    return
+  }
+  const controller = new AbortController()
+  testController = controller
+  modelTestResults.value = []
+  try {
+    for (const row of providerForm.models.rows) {
+      const model = row.upstream_model.trim()
+      testingModel.value = model
+      const result = await api.testProviderModel({
+        model, provider_id: providerForm.id, protocol_type: providerForm.protocol_type,
+        endpoint: providerForm.endpoint, upstream_api_key: providerForm.upstream_api_key || undefined,
+      }, controller.signal)
+      if (controller.signal.aborted) return
+      modelTestResults.value.push({ model, ...result })
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      const failure = session.handleFailure(error)
+      if (!session.signedIn.value) resetWorkspace()
+      errorMessage.value = failureCopy(failure)
+    }
+  } finally {
+    if (testController === controller) {
+      testController = null
+      testingModel.value = ''
+    }
+  }
+}
+
 const providerDetailDialog = ref<HTMLDialogElement | null>(null)
 const providerDetail = ref<Provider | null>(null)
 
@@ -273,6 +326,8 @@ function resetWorkspace() {
   closeCredentialDialog()
   closeCredentialDetail()
   closeDebugDialog()
+  rotationDialog.value?.close()
+  rotationTarget.value = null
   dismissSecret()
 }
 
@@ -419,6 +474,7 @@ function closeProviderDetail() {
  * edit of the stored provider and saving again finishes only what is left.
  */
 async function saveProviderDialog() {
+  if (testingModel.value || busy.value) return
   clearFeedback()
   const bounds = readBounds(providerForm.bounds, PROVIDER_BOUND_FIELDS)
   if ('error' in bounds) {
@@ -457,13 +513,15 @@ async function persistProvider(admission: ProviderAdmissionWrite, health: Provid
   if (providerForm.id === null) {
     const created = await api.createProvider({
       ...fields,
+      models: providerForm.models.rows.map(row => ({ upstream_model: row.upstream_model.trim(), cost_ratio: row.cost_ratio.trim() })),
       protocol_type: providerForm.protocol_type,
       upstream_api_key: providerForm.upstream_api_key,
       ...admission,
       ...(health ? { health } : {}),
     })
     providerForm.id = created.id
-    providerForm.upstream_api_key = ''
+    closeProviderDialog()
+    return
   } else {
     await api.updateProvider(providerForm.id, {
       ...fields,
@@ -881,13 +939,22 @@ async function saveCredential() {
   })
 }
 
-async function rotateKey(id: number, name: string) {
-  if (!window.confirm(t('confirm.credentialRotate', { name }))) {
-    return
-  }
+function openRotationDialog(key: ApiKey) {
+  rotationTarget.value = key
+  rotationDialog.value?.showModal()
+}
+
+async function rotateKey() {
+  if (!rotationTarget.value || !rotationDialog.value?.open || busy.value) return
+  const { id } = rotationTarget.value
+  rotationDialog.value.close()
   await runAction(async () => {
     const rotated = await api.rotateApiKey(id)
+    rotationResult.value = true
+    rotationCopied.value = false
     showSecret(rotated.api_key_secret, page('credential.newForName', { name: rotated.api_key.name }))
+    await nextTick()
+    rotatedSecretDialog.value?.showModal()
     keyPage.value = await loadApiKeys(api, keyPage.value, true)
   })
 }
@@ -909,6 +976,9 @@ function showSecret(value: string, action: PageCopy) {
 }
 
 function dismissSecret() {
+  if (rotationResult.value) rotatedSecretDialog.value?.close()
+  rotationResult.value = false
+  rotationCopied.value = false
   oneTimeSecret.value = null
   oneTimeAction.value = null
   oneTimePassword.value = null
@@ -923,7 +993,8 @@ async function copyPassword() {
 async function copySecret() {
   if (!oneTimeSecret.value) return
   await navigator.clipboard.writeText(oneTimeSecret.value)
-  notice.value = page('credential.copied')
+  if (rotationResult.value) rotationCopied.value = true
+  else notice.value = page('credential.copied')
 }
 
 async function loadMoreLogs() {
@@ -1165,17 +1236,27 @@ onMounted(restoreSession)
       <p v-if="errorMessage && !credentialDialogOpen && !providerDialogOpen" class="alert error" role="alert">{{ show(errorMessage) }}</p>
       <p v-if="notice" class="alert success" role="status">{{ show(notice) }}</p>
 
-      <section v-if="oneTimeSecret" class="credential-card" aria-live="assertive">
-        <div>
-          <h2>{{ show(oneTimeAction) }}</h2>
-          <p>{{ t('secret.once') }}</p>
+      <component
+        v-if="oneTimeSecret"
+        :is="rotationResult ? 'dialog' : 'section'"
+        ref="rotatedSecretDialog"
+        :class="{ modal: rotationResult }"
+        aria-labelledby="one-time-credential-title"
+        @close="dismissSecret"
+      >
+        <div class="credential-card" aria-live="polite">
+          <div>
+            <h2 id="one-time-credential-title">{{ show(oneTimeAction) }}</h2>
+            <p>{{ t('secret.once') }}</p>
+          </div>
+          <code>{{ oneTimeSecret }}</code>
+          <div class="actions">
+            <button class="button primary" @click="copySecret">{{ t('secret.copy') }}</button>
+            <button class="button ghost" @click="dismissSecret">{{ t('secret.stored') }}</button>
+          </div>
+          <p v-if="rotationCopied" role="status">{{ t('credential.copied') }}</p>
         </div>
-        <code>{{ oneTimeSecret }}</code>
-        <div class="actions">
-          <button class="button primary" @click="copySecret">{{ t('secret.copy') }}</button>
-          <button class="button ghost" @click="dismissSecret">{{ t('secret.stored') }}</button>
-        </div>
-      </section>
+      </component>
 
       <section v-if="oneTimePassword" class="credential-card" aria-live="assertive">
         <div>
@@ -1190,6 +1271,21 @@ onMounted(restoreSession)
       </section>
 
       <template v-if="activeView === 'keys'">
+        <dialog
+          ref="rotationDialog"
+          class="modal rotation-modal"
+          aria-labelledby="rotation-title"
+          aria-describedby="rotation-warning"
+          @close="rotationTarget = null"
+        >
+          <h2 id="rotation-title">{{ t('action.rotate') }}</h2>
+          <p id="rotation-warning">{{ t('confirm.credentialRotate', { name: rotationTarget?.name ?? '' }) }}</p>
+          <div class="actions">
+            <button class="button ghost" type="button" autofocus @click="rotationDialog?.close()">{{ t('action.cancel') }}</button>
+            <button class="button primary" type="button" :disabled="busy" @click="rotateKey">{{ t('action.confirmRotate') }}</button>
+          </div>
+        </dialog>
+
         <dialog
           ref="credentialDialog"
           class="modal"
@@ -1446,7 +1542,7 @@ onMounted(restoreSession)
                         <button class="button ghost" type="button" @click="openCredentialDetail(key)">{{ t('action.details') }}</button>
                         <button class="button ghost" type="button" @click="openKeyEdit(key)">{{ t('action.edit') }}</button>
                         <button class="button ghost" type="button" @click="openDebug(key)">{{ t('action.debug') }}</button>
-                        <button class="button ghost" :disabled="busy" @click="rotateKey(key.id, key.name)">{{ t('action.rotate') }}</button>
+                        <button class="button ghost" :disabled="busy" @click="openRotationDialog(key)">{{ t('action.rotate') }}</button>
                         <button class="button danger" :disabled="busy" @click="deleteKey(key.id, key.name)">{{ t('action.delete') }}</button>
                       </div>
                     </td>
@@ -1501,6 +1597,14 @@ onMounted(restoreSession)
               />
             </label>
             <ProviderModelsEditor v-model="providerForm.models" />
+            <section class="wide" aria-live="polite">
+              <button class="button ghost" type="button" :disabled="busy || !!testingModel" @click="testProviderModels">{{ t('providerModels.test') }}</button>
+              <p v-if="testingModel">{{ t('providerModels.testing', { model: testingModel }) }}</p>
+              <ul v-if="modelTestResults.length">
+                <li v-for="result in modelTestResults" :key="result.model">{{ result.model }} · {{ t(`providerModels.${result.outcome}`) }} <span v-if="result.status">(HTTP {{ result.status }})</span></li>
+              </ul>
+              <p v-if="modelTestResults.length === providerForm.models.rows.length && modelTestResults.length && modelTestResults.every(row => row.outcome === 'unauthorized')">{{ t('providerModels.keyRejected') }}</p>
+            </section>
             <fieldset class="wide bounds">
               <legend>{{ t('bounds.legendProvider') }}</legend>
               <label>{{ t('bounds.maxConcurrent') }}
@@ -1520,7 +1624,7 @@ onMounted(restoreSession)
               <p class="section-note">{{ t('healthProbe.note') }}</p>
             </fieldset>
             <div class="actions wide">
-              <button class="button primary" :disabled="busy">{{ providerForm.id === null ? t('action.createProvider') : t('action.save') }}</button>
+              <button class="button primary" :disabled="busy || !!testingModel">{{ providerForm.id === null ? t('action.createProvider') : t('action.save') }}</button>
               <button class="button ghost" type="button" :disabled="busy" @click="cancelProviderDialog">{{ t('action.cancel') }}</button>
             </div>
           </form>
@@ -2174,6 +2278,7 @@ input:focus, select:focus {
   border-radius: var(--radius-md);
   box-shadow: none;
 }
+.rotation-modal { width: min(440px, calc(100vw - 48px)); overflow-wrap: anywhere; }
 .debug-modal { width: min(880px, calc(100vw - 48px)); }
 .modal::backdrop { background: rgba(26, 33, 29, .32); }
 .debug-providers {

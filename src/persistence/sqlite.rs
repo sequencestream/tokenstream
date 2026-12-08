@@ -296,9 +296,9 @@ impl ProviderRepository for SqliteDatabase {
         // The probe is stored as its path and its three numbers rather than as
         // the URL it resolved to, so the row stays origin-relative.
         let probe = provider.probe().map(probe_columns).transpose()?;
-        timed(
-            self.admin_timeout,
-            sqlx::query_as::<_, ProviderRow>(
+        within(self.admin_timeout, async {
+            let mut tx = self.shared.begin().await.map_err(map_transaction_error)?;
+            let row = sqlx::query_as::<_, ProviderRow>(
                 "INSERT INTO ts_provider (
                  name, protocol_type, endpoint, upstream_api_key_ciphertext, status,
                  max_concurrent_requests, max_requests_per_second,
@@ -320,11 +320,25 @@ impl ProviderRepository for SqliteDatabase {
             .bind(probe.as_ref().map(|probe| probe.timeout_ms))
             .bind(probe.as_ref().map(|probe| probe.failure_threshold))
             .bind(to_epoch_micros(provider.created_at))
-            .fetch_one(&self.shared),
-        )
-        .await
-        .map_err(|error| map_write_error(error, WRITE_OPERATION))?
-        .into_provider()
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| map_write_error(error, WRITE_OPERATION))?
+            .into_provider()?;
+            for (order, (name, ratio)) in provider.models.into_iter().enumerate() {
+                sqlx::query("INSERT INTO ts_provider_model (provider_id, upstream_model, cost_ratio_ppm, is_baseline, order_seq, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)")
+                    .bind(row.id().get())
+                    .bind(name)
+                    .bind(ratio.ppm())
+                    .bind(order as i64)
+                    .bind(to_epoch_micros(provider.created_at))
+                    .bind(to_epoch_micros(provider.created_at))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| map_write_error(error, WRITE_OPERATION))?;
+            }
+            tx.commit().await.map_err(map_transaction_error)?;
+            Ok(row)
+        }).await
     }
 
     /// Writes only the named fields and returns the complete reloaded row.
@@ -1247,6 +1261,15 @@ impl ProviderModelRepository for SqliteDatabase {
             .await?
             {
                 return Err(RepositoryError::InUse);
+            }
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ts_provider_model WHERE provider_id = ?")
+                    .bind(current.provider_id().get())
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(map_read_error)?;
+            if count <= 1 {
+                return Err(RepositoryError::LastModel);
             }
             sqlx::query("DELETE FROM ts_provider_model WHERE id = ?")
                 .bind(id.get())

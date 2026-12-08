@@ -187,7 +187,14 @@ export interface SessionResponse {
   role: AccountRole
 }
 
+export type ModelTestOutcome = 'ok' | 'unauthorized' | 'forbidden' | 'missing' | 'limited' | 'invalidReply' | 'upstreamError' | 'timeout' | 'connectionFailed'
+export interface ModelTestResult {
+  outcome: ModelTestOutcome
+  status: number | null
+}
+
 export interface ProviderWrite {
+  models: ProviderModelWrite[]
   name: string
   protocol_type: ProtocolType
   endpoint: string
@@ -199,7 +206,7 @@ export interface ProviderWrite {
   health?: ProviderHealthWrite
 }
 
-export type ProviderUpdate = Partial<Omit<ProviderWrite, 'protocol_type'>> & {
+export type ProviderUpdate = Partial<Omit<ProviderWrite, 'protocol_type' | 'models'>> & {
   /** Bounds are set together or not at all, so one edit can change them all. */
   admission?: ProviderAdmissionWrite
 }
@@ -343,6 +350,10 @@ export class AdminApi {
   /** Reads one page of a cursor list. The query already carries its cursor. */
   list<T>(path: string, query: URLSearchParams): Promise<Page<T>> {
     return this.#request<Page<T>>(`${path}?${query}`)
+  }
+
+  testProviderModel(body: { provider_id: number | null; protocol_type: ProtocolType; endpoint: string; upstream_api_key?: string; model: string }, signal: AbortSignal): Promise<ModelTestResult> {
+    return this.#request(`${PROVIDERS_PATH}/test-model`, { method: 'POST', body: JSON.stringify(body), signal })
   }
 
   /** Creates a provider. A provider no longer issues any credential. */

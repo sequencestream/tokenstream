@@ -63,6 +63,10 @@ fn request(
         endpoint.to_owned(),
         SecretString::new(UPSTREAM_KEY),
         status,
+        vec![(
+            "initial-model".into(),
+            tokenstream::domain::CostRatio::BASELINE,
+        )],
     )
 }
 

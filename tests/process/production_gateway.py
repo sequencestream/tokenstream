@@ -338,17 +338,9 @@ def sign_in(admin_port):
 def create_provider(admin_port, auth, name, protocol, endpoint):
     """Creates a provider, which now issues no credential of its own."""
     body = json.dumps(dict(name=name, protocol_type=protocol, endpoint=endpoint,
-                           upstream_api_key='upstream-secret', status='enabled')).encode()
+                           upstream_api_key='upstream-secret', status='enabled',
+                           models=[dict(upstream_model=TEST_MODEL, cost_ratio='1')])).encode()
     status, _, response = exchange(admin_port, 'POST', '/admin/api/providers', body, auth)
-    assert status == 201, response
-    return json.loads(response)['id']
-
-
-def allow_model(admin_port, auth, provider_id, upstream_model):
-    """Allows one upstream model on a provider and returns its identifier."""
-    body = json.dumps(dict(upstream_model=upstream_model, cost_ratio='1')).encode()
-    status, _, response = exchange(
-        admin_port, 'POST', f'/admin/api/providers/{provider_id}/models', body, auth)
     assert status == 201, response
     return json.loads(response)['id']
 
@@ -359,7 +351,9 @@ def issue_credential(admin_port, auth, account_id, provider_id, name):
     Its one custom model is the default, so a request that names no model is
     sent upstream as the provider's allowed model.
     """
-    model_id = allow_model(admin_port, auth, provider_id, TEST_MODEL)
+    status, _, response = exchange(admin_port, 'GET', f'/admin/api/providers/{provider_id}/models', headers=auth)
+    assert status == 200, response
+    model_id = json.loads(response)['items'][0]['id']
     models = [dict(name=TEST_MODEL, is_default=True, provider_model_ids=[model_id])]
     body = json.dumps(dict(account_id=account_id, name=name, provider_ids=[provider_id],
                            default_provider_id=provider_id, status='enabled',

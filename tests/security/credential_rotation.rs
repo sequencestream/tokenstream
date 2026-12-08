@@ -51,6 +51,10 @@ async fn provider(
             "https://api.example.com/base".to_owned(),
             SecretString::new(UPSTREAM_KEY),
             ProviderStatus::Enabled,
+            vec![(
+                "initial-model".into(),
+                tokenstream::domain::CostRatio::BASELINE,
+            )],
         ))
         .await
         .expect("create provider")
@@ -262,6 +266,10 @@ fn master_provider(name: &str) -> CreateProviderRequest {
         "https://upstream.example".to_owned(),
         SecretString::new(UPSTREAM_KEY),
         ProviderStatus::Enabled,
+        vec![(
+            "initial-model".into(),
+            tokenstream::domain::CostRatio::BASELINE,
+        )],
     )
 }
 
