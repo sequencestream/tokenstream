@@ -361,7 +361,7 @@ async function editCredential(page, keyName, providerName, label, issuedCredenti
     .getByRole('cell', { name: new RegExp(`${providerName}.*${orderedProvider} \\(default\\)`) })
     .waitFor()
   await row(editedName)
-    .getByRole('cell', { name: `coding (default) → ${providerName}: ${UPSTREAM_MODEL}, ${orderedProvider}: ${UPSTREAM_MODEL}` })
+    .getByRole('cell', { name: 'coding (default)', exact: true })
     .waitFor()
 
   // Cancelling an edit discards the drafts and leaves the credential as stored.
@@ -463,7 +463,8 @@ async function runSuite(browser, origin, label) {
       ['browser-extra', '5'],
     ])
     assert.equal(await page.locator('.credential-card').count(), 0)
-    await providerRow(page, providerName).getByRole('cell', { name: `${UPSTREAM_MODEL}, browser-extra` }).waitFor()
+    const modelCell = providerRow(page, providerName).getByRole('cell', { name: /browser-extra/ })
+    assert.equal(await modelCell.innerText(), `${UPSTREAM_MODEL}\nbrowser-extra`)
 
     // The details list every allowed model with its ratio and lead to the edit,
     // which withdraws a model when its row is removed and the dialog saved.
@@ -502,7 +503,7 @@ async function runSuite(browser, origin, label) {
     await page
       .getByRole('row')
       .filter({ has: page.getByRole('cell', { name: keyName, exact: true }) })
-      .getByRole('cell', { name: `coding (default) → ${providerName}: ${UPSTREAM_MODEL}` })
+      .getByRole('cell', { name: 'coding (default)', exact: true })
       .waitFor()
     assert.deepEqual(await storedCredentialTraces(page, createdCredential), {
       local: false,

@@ -367,14 +367,9 @@ async function saveBaseline() {
   })
 }
 
-/** A credential's custom models as one line, such as `coding (default) → a: gpt-5`. */
 function modelSummary(key: ApiKey): string {
   return key.models
-    .map((model) => {
-      const targets = model.targets.map((target) => `${providerName(target.provider_id)}: ${target.upstream_model}`)
-      const suffix = model.is_default ? t('credential.defaultSuffix') : ''
-      return `${model.name}${suffix} → ${targets.join(', ')}`
-    })
+    .map((model) => model.name + (model.is_default ? t('credential.defaultSuffix') : ''))
     .join('; ')
 }
 
@@ -1695,7 +1690,10 @@ onMounted(restoreSession)
                   <td><span class="badge" :class="provider.status">{{ statusLabel(provider.status) }}</span></td>
                   <td><span class="badge" :class="provider.health">{{ healthLabel(provider.health) }}</span></td>
                   <td class="fill">{{ provider.endpoint }}</td>
-                  <td>{{ (providerModels[provider.id] ?? []).map((model) => model.upstream_model).join(', ') || '—' }}</td>
+                  <td>
+                    <div v-for="model in providerModels[provider.id]" :key="model.id">{{ model.upstream_model }}</div>
+                    <span v-if="!providerModels[provider.id]?.length">—</span>
+                  </td>
                   <td>{{ boundSummary([[t('bounds.conc'), provider.max_concurrent_requests], [t('bounds.rate'), provider.max_requests_per_second]], t('bounds.unbounded')) }}</td>
                   <td>{{ formatDate(provider.created_at) }}</td>
                   <td class="row-actions">
