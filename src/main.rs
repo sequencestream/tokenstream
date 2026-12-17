@@ -210,20 +210,23 @@ async fn run(config: Config) -> Result<(), StartupFailure> {
         config.upstream_connect_timeout(),
         metrics.clone(),
     );
-    tokenstream::run_with_health(
+    tokenstream::Planes::new(
         config.data_listen_addr(),
         config.admin_listen_addr(),
-        tokenstream::RegisteredMigrations,
         gateway,
         admin_api,
         admission,
-        metrics,
-        tokenstream::wait_for_shutdown_signal(),
         config.shutdown_drain_timeout(),
-        events,
-        log_worker,
-        config.log_flush_timeout(),
-        health,
+    )
+    .with_metrics(metrics)
+    .with_health(health)
+    .bind_with(
+        tokenstream::wait_for_shutdown_signal(),
+        tokenstream::RequestLogs {
+            events,
+            worker: log_worker,
+            flush_timeout: config.log_flush_timeout(),
+        },
     )
     .await
     .map_err(|_| {
