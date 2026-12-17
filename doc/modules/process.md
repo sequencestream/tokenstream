@@ -49,13 +49,13 @@ sequenceDiagram
             P->>D: Abort remaining work
             P->>C: Abort remaining work
         end
-        P->>H: Join the probe task up to timeout
-        opt Probe deadline exceeded
-            P->>H: Abort the in-flight probe
-        end
         P->>L: Close sink and flush up to timeout
         opt Flush deadline exceeded
             P->>L: Abort writer and drop remaining events
+        end
+        P->>H: Join the probe task up to timeout
+        opt Probe deadline exceeded
+            P->>H: Abort the in-flight probe
         end
     end
 ```
@@ -69,7 +69,7 @@ The compiled administration page is served from the control-plane listener so th
 - Neither listener binds unless every required or defaulted setting is valid, including hashing budgets that sum to at most the process-wide ceiling, authentication reservations inside the pool size, and a data-plane connection cap that is never below the proxy admission limit.
 - The master key is exactly 32 bytes encoded as 64 hexadecimal characters. The administrator hash uses Argon2id. The master key is never stored in the database.
 - Forced cancellation after the drain period leaves unfinished WebSocket records incomplete and does not invent a close event ([ADR 0005](../adr/0005-best-effort-metadata-logging.md)).
-- The probe task is the only background work that contacts an upstream on a schedule rather than on a request, and it is joined on the same bounded wait as the log flush so a stopping process does not leave a probe in flight.
+- The probe task is the only background work that contacts an upstream on a schedule rather than on a request. Shutdown tells it to stop before the drain, flushes the request log, then joins the probe on that same bounded wait. A probe holds nothing the log writer reads, so a slow probe cannot delay the flush, and a stopping process does not leave a probe in flight.
 - Exhausting one plane's hashing budget does not borrow the other plane's slots.
 
 ## Failures and bounds

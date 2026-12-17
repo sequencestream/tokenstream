@@ -103,22 +103,26 @@ async fn migrations_finish_before_either_plane_binds() -> io::Result<()> {
     let started = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Notify::new());
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server = tokio::spawn(tokenstream::run(
-        data_address,
-        control_address,
-        BlockingMigrations {
-            started: Arc::clone(&started),
-            release: Arc::clone(&release),
-        },
-        PlaneCredentials,
-        PlaneCredentials,
-        admission(64),
-        async move {
-            shutdown_rx.await.map_err(io::Error::other)?;
-            Ok(())
-        },
-        Duration::from_millis(100),
-    ));
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data_address,
+            control_address,
+            PlaneCredentials,
+            PlaneCredentials,
+            admission(64),
+            Duration::from_millis(100),
+        )
+        .start(
+            BlockingMigrations {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            },
+            async move {
+                shutdown_rx.await.map_err(io::Error::other)?;
+                Ok(())
+            },
+        ),
+    );
 
     while !started.load(Ordering::SeqCst) {
         tokio::task::yield_now().await;
@@ -141,19 +145,20 @@ async fn planes_have_independent_routes_and_credentials() -> io::Result<()> {
     let data_address = unused_address().await?;
     let control_address = unused_address().await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server = tokio::spawn(tokenstream::run(
-        data_address,
-        control_address,
-        ImmediateMigrations,
-        PlaneCredentials,
-        PlaneCredentials,
-        admission(64),
-        async move {
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data_address,
+            control_address,
+            PlaneCredentials,
+            PlaneCredentials,
+            admission(64),
+            Duration::from_millis(100),
+        )
+        .start(ImmediateMigrations, async move {
             shutdown_rx.await.map_err(io::Error::other)?;
             Ok(())
-        },
-        Duration::from_millis(100),
-    ));
+        }),
+    );
     wait_until_listening(data_address).await?;
     wait_until_listening(control_address).await?;
 
@@ -200,19 +205,20 @@ async fn shutdown_stops_accepting_and_has_a_fixed_upper_bound() -> io::Result<()
     let control_address = unused_address().await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let drain_timeout = Duration::from_millis(50);
-    let server = tokio::spawn(tokenstream::run(
-        data_address,
-        control_address,
-        ImmediateMigrations,
-        PlaneCredentials,
-        PlaneCredentials,
-        admission(64),
-        async move {
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data_address,
+            control_address,
+            PlaneCredentials,
+            PlaneCredentials,
+            admission(64),
+            drain_timeout,
+        )
+        .start(ImmediateMigrations, async move {
             shutdown_rx.await.map_err(io::Error::other)?;
             Ok(())
-        },
-        drain_timeout,
-    ));
+        }),
+    );
     wait_until_listening(data_address).await?;
 
     let mut held_connection = TcpStream::connect(data_address).await?;

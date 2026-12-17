@@ -76,19 +76,20 @@ async fn the_data_plane_sheds_load_with_a_sanitized_503() -> io::Result<()> {
     assert_eq!(control.in_flight(), 1);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server = tokio::spawn(tokenstream::run(
-        data_address,
-        control_address,
-        ImmediateMigrations,
-        RejectAll,
-        RejectAll,
-        control.clone(),
-        async move {
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data_address,
+            control_address,
+            RejectAll,
+            RejectAll,
+            control.clone(),
+            Duration::from_millis(50),
+        )
+        .start(ImmediateMigrations, async move {
             shutdown_rx.await.map_err(io::Error::other)?;
             Ok(())
-        },
-        Duration::from_millis(50),
-    ));
+        }),
+    );
     wait_until_listening(data_address).await?;
 
     // Health checks are not proxy traffic and never consume a slot.
@@ -142,19 +143,20 @@ async fn every_admitted_request_returns_its_slot() -> io::Result<()> {
     let control = admission(1);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server = tokio::spawn(tokenstream::run(
-        data_address,
-        control_address,
-        ImmediateMigrations,
-        RejectAll,
-        RejectAll,
-        control.clone(),
-        async move {
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data_address,
+            control_address,
+            RejectAll,
+            RejectAll,
+            control.clone(),
+            Duration::from_millis(50),
+        )
+        .start(ImmediateMigrations, async move {
             shutdown_rx.await.map_err(io::Error::other)?;
             Ok(())
-        },
-        Duration::from_millis(50),
-    ));
+        }),
+    );
     wait_until_listening(data_address).await?;
 
     for _ in 0..8 {
