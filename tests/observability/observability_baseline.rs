@@ -308,23 +308,29 @@ async fn the_data_plane_serves_no_exposition() -> io::Result<()> {
         metrics.clone(),
     );
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(tokenstream::run_with_logging(
-        data,
-        control,
-        Migrations,
-        RejectingCredentials,
-        AdminSession,
-        admission(metrics.clone(), 8),
-        metrics,
-        async move {
-            let _ = shutdown_rx.await;
-            Ok(())
-        },
-        Duration::from_millis(20),
-        events,
-        worker,
-        Duration::from_millis(20),
-    ));
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data,
+            control,
+            RejectingCredentials,
+            AdminSession,
+            admission(metrics.clone(), 8),
+            Duration::from_millis(20),
+        )
+        .with_metrics(metrics)
+        .start_with(
+            Migrations,
+            async move {
+                let _ = shutdown_rx.await;
+                Ok(())
+            },
+            tokenstream::RequestLogs {
+                events,
+                worker,
+                flush_timeout: Duration::from_millis(20),
+            },
+        ),
+    );
     wait_until_listening(data).await?;
 
     let mut plane = TcpStream::connect(data).await?;

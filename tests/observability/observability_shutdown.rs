@@ -147,23 +147,29 @@ async fn authenticated_control_plane_exports_only_aggregate_metrics() -> io::Res
         metrics.clone(),
     );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server = tokio::spawn(tokenstream::run_with_logging(
-        data,
-        control,
-        Migrations,
-        Credentials,
-        Credentials,
-        admission(metrics.clone()),
-        metrics,
-        async move {
-            shutdown_rx.await.map_err(io::Error::other)?;
-            Ok(())
-        },
-        Duration::from_millis(20),
-        events,
-        worker,
-        Duration::from_millis(20),
-    ));
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data,
+            control,
+            Credentials,
+            Credentials,
+            admission(metrics.clone()),
+            Duration::from_millis(20),
+        )
+        .with_metrics(metrics)
+        .start_with(
+            Migrations,
+            async move {
+                shutdown_rx.await.map_err(io::Error::other)?;
+                Ok(())
+            },
+            tokenstream::RequestLogs {
+                events,
+                worker,
+                flush_timeout: Duration::from_millis(20),
+            },
+        ),
+    );
     wait_until_listening(control).await?;
 
     let mut connection = TcpStream::connect(control).await?;
@@ -203,23 +209,29 @@ async fn shutdown_drains_connections_then_bounds_log_flush_without_synthesizing_
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let drain_timeout = Duration::from_millis(30);
     let flush_timeout = Duration::from_millis(40);
-    let server = tokio::spawn(tokenstream::run_with_logging(
-        data,
-        control,
-        Migrations,
-        Credentials,
-        Credentials,
-        admission(metrics.clone()),
-        metrics.clone(),
-        async move {
-            shutdown_rx.await.map_err(io::Error::other)?;
-            Ok(())
-        },
-        drain_timeout,
-        events,
-        worker,
-        flush_timeout,
-    ));
+    let server = tokio::spawn(
+        tokenstream::Planes::session_gated(
+            data,
+            control,
+            Credentials,
+            Credentials,
+            admission(metrics.clone()),
+            drain_timeout,
+        )
+        .with_metrics(metrics.clone())
+        .start_with(
+            Migrations,
+            async move {
+                shutdown_rx.await.map_err(io::Error::other)?;
+                Ok(())
+            },
+            tokenstream::RequestLogs {
+                events,
+                worker,
+                flush_timeout,
+            },
+        ),
+    );
     wait_until_listening(data).await?;
 
     let mut held = TcpStream::connect(data).await?;

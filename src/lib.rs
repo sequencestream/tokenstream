@@ -137,7 +137,7 @@ pub trait ControlPlaneService: Send + Sync + 'static {
     ) -> impl Future<Output = Response<ResponseBody>> + Send;
 }
 
-struct AuthenticatedControl<C>(C);
+pub struct AuthenticatedControl<C>(C);
 
 impl<C> ControlPlaneService for AuthenticatedControl<C>
 where
@@ -148,14 +148,239 @@ where
     }
 }
 
-/// Placeholder migration registry. Database migrations are added by the persistence layer.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RegisteredMigrations;
+/// Both listeners, the service bound to each plane, and the drain budget.
+///
+/// Schema migration, key recovery, and account bootstrap stay with the caller
+/// when that work must observe the migrated schema before this value exists.
+/// [`Planes::start`] runs migrations itself for a caller whose only preparation
+/// is the schema, and it does that before either socket is bound and before a
+/// health probe is started.
+pub struct Planes<D, C> {
+    data_address: SocketAddr,
+    control_address: SocketAddr,
+    data: D,
+    control: C,
+    admission: AdmissionControl,
+    metrics: Metrics,
+    drain_timeout: Duration,
+    health: Option<crate::providers::health::HealthProber>,
+}
 
-impl MigrationRunner for RegisteredMigrations {
-    async fn run(&self) -> io::Result<()> {
+/// The request-log bus, the worker that drains it, and how long that drain may take.
+pub struct RequestLogs<L> {
+    pub events: crate::events::EventBus,
+    pub worker: crate::logging::LogWriter<L>,
+    pub flush_timeout: Duration,
+}
+
+/// Satisfies the log-store bound on the path that has no request-log worker.
+struct NoRequestLog;
+
+impl crate::logging::LogStore for NoRequestLog {
+    async fn write_batch(
+        &self,
+        _events: &[crate::logging::LogEvent],
+    ) -> Result<(), crate::persistence::RepositoryError> {
         Ok(())
     }
+}
+
+impl<D, C> Planes<D, C> {
+    pub fn new(
+        data_address: SocketAddr,
+        control_address: SocketAddr,
+        data: D,
+        control: C,
+        admission: AdmissionControl,
+        drain_timeout: Duration,
+    ) -> Self {
+        Self {
+            data_address,
+            control_address,
+            data,
+            control,
+            admission,
+            metrics: Metrics::default(),
+            drain_timeout,
+            health: None,
+        }
+    }
+
+    pub fn with_metrics(mut self, metrics: Metrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    pub fn with_health(mut self, health: crate::providers::health::HealthProber) -> Self {
+        self.health = Some(health);
+        self
+    }
+}
+
+impl<D, A> Planes<D, AuthenticatedControl<A>>
+where
+    A: ControlPlaneAuthenticator,
+{
+    /// A control plane that serves health, a session gate, and the exposition.
+    pub fn session_gated(
+        data_address: SocketAddr,
+        control_address: SocketAddr,
+        data: D,
+        control: A,
+        admission: AdmissionControl,
+        drain_timeout: Duration,
+    ) -> Self {
+        Self::new(
+            data_address,
+            control_address,
+            data,
+            AuthenticatedControl(control),
+            admission,
+            drain_timeout,
+        )
+    }
+}
+
+impl<D, C> Planes<D, C>
+where
+    D: DataPlaneService,
+    C: ControlPlaneService,
+{
+    /// Binds both listeners and serves until `shutdown` has drained.
+    pub async fn bind<S>(self, shutdown: S) -> io::Result<BoundPlanes>
+    where
+        S: Future<Output = io::Result<()>>,
+    {
+        finish::<D, C, S, NoRequestLog>(self, shutdown, None).await
+    }
+
+    /// [`bind`](Self::bind), with the request-log worker stopped after the drain.
+    pub async fn bind_with<S, L>(self, shutdown: S, logs: RequestLogs<L>) -> io::Result<BoundPlanes>
+    where
+        S: Future<Output = io::Result<()>>,
+        L: crate::logging::LogStore,
+    {
+        finish(self, shutdown, Some(logs)).await
+    }
+
+    /// Runs `migrations` to completion, then [`bind`](Self::bind).
+    pub async fn start<M, S>(self, migrations: M, shutdown: S) -> io::Result<BoundPlanes>
+    where
+        M: MigrationRunner,
+        S: Future<Output = io::Result<()>>,
+    {
+        migrations.run().await?;
+        self.bind(shutdown).await
+    }
+
+    /// Runs `migrations` to completion, then [`bind_with`](Self::bind_with).
+    pub async fn start_with<M, S, L>(
+        self,
+        migrations: M,
+        shutdown: S,
+        logs: RequestLogs<L>,
+    ) -> io::Result<BoundPlanes>
+    where
+        M: MigrationRunner,
+        S: Future<Output = io::Result<()>>,
+        L: crate::logging::LogStore,
+    {
+        migrations.run().await?;
+        self.bind_with(shutdown, logs).await
+    }
+}
+
+/// Serves both planes, then stops the probe and flushes the request log.
+///
+/// The probe is told to stop when shutdown resolves, so it issues nothing new
+/// while connections drain. The log writer is flushed next, and the probe is
+/// joined after that with the same bound. A task that outlasts the bound is
+/// aborted. A probe holds nothing the log writer reads, so the flush is not
+/// delayed by a probe that is still in flight.
+async fn finish<D, C, S, L>(
+    mut planes: Planes<D, C>,
+    shutdown: S,
+    logs: Option<RequestLogs<L>>,
+) -> io::Result<BoundPlanes>
+where
+    D: DataPlaneService,
+    C: ControlPlaneService,
+    S: Future<Output = io::Result<()>>,
+    L: crate::logging::LogStore,
+{
+    let drain_timeout = planes.drain_timeout;
+    let health = planes.health.take();
+    let flush_timeout = logs.as_ref().map(|logs| logs.flush_timeout);
+    let (stop, stopped) = watch::channel(false);
+    let prober_task = health.map(|health| tokio::spawn(Arc::new(health).run(stopped)));
+
+    let (events, worker_task) = match logs {
+        Some(RequestLogs { events, worker, .. }) => {
+            (Some(events), Some(tokio::spawn(worker.run())))
+        }
+        None => (None, None),
+    };
+
+    let result = listen(planes, async {
+        let result = shutdown.await;
+        let _ = stop.send(true);
+        result
+    })
+    .await;
+
+    // Dropping the bus closes the worker after every connection task has
+    // finished. An aborted worker records what it did not persist on its own
+    // subscriber counters; nothing synthesizes a completion event.
+    drop(events);
+    if let Some(mut worker_task) = worker_task {
+        let timeout = flush_timeout.expect("a request-log worker has a flush timeout");
+        if tokio::time::timeout(timeout, &mut worker_task)
+            .await
+            .is_err()
+        {
+            worker_task.abort();
+            let _ = worker_task.await;
+        }
+    }
+    if let Some(mut prober_task) = prober_task {
+        let _ = stop.send(true);
+        let timeout = flush_timeout.unwrap_or(drain_timeout);
+        if tokio::time::timeout(timeout, &mut prober_task)
+            .await
+            .is_err()
+        {
+            prober_task.abort();
+            let _ = prober_task.await;
+        }
+    }
+    result
+}
+
+async fn listen<D, C, S>(planes: Planes<D, C>, shutdown: S) -> io::Result<BoundPlanes>
+where
+    D: DataPlaneService,
+    C: ControlPlaneService,
+    S: Future<Output = io::Result<()>>,
+{
+    let data_listener = TcpListener::bind(planes.data_address).await?;
+    let control_listener = TcpListener::bind(planes.control_address).await?;
+    let bound = BoundPlanes {
+        data: data_listener.local_addr()?,
+        control: control_listener.local_addr()?,
+    };
+
+    serve(
+        data_listener,
+        control_listener,
+        Arc::new(planes.data),
+        Arc::new(planes.control),
+        Arc::new(planes.admission),
+        planes.metrics,
+        shutdown,
+        planes.drain_timeout,
+    )
+    .await?;
+    Ok(bound)
 }
 
 /// Closed authentication used until the corresponding credential verifier is installed.
@@ -201,279 +426,6 @@ pub async fn wait_for_shutdown_signal() -> io::Result<()> {
     {
         tokio::signal::ctrl_c().await
     }
-}
-
-/// Runs migrations, binds both planes, and serves until shutdown has drained or timed out.
-///
-/// This composition root assembles one dependency per plane concern, so its
-/// explicit parameter list is intentionally longer than the lint default.
-#[allow(clippy::too_many_arguments)]
-pub async fn run<M, D, C, S>(
-    data_address: SocketAddr,
-    control_address: SocketAddr,
-    migrations: M,
-    data_authenticator: D,
-    control_authenticator: C,
-    admission: AdmissionControl,
-    shutdown: S,
-    drain_timeout: Duration,
-) -> io::Result<BoundPlanes>
-where
-    M: MigrationRunner,
-    D: DataPlaneService,
-    C: ControlPlaneAuthenticator,
-    S: Future<Output = io::Result<()>>,
-{
-    run_observed(
-        data_address,
-        control_address,
-        migrations,
-        data_authenticator,
-        control_authenticator,
-        admission,
-        Metrics::default(),
-        shutdown,
-        drain_timeout,
-    )
-    .await
-}
-
-/// Runs both planes, then closes and flushes the request-log worker in its own
-/// bounded phase after proxy connections have drained.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_logging<M, D, C, S, L>(
-    data_address: SocketAddr,
-    control_address: SocketAddr,
-    migrations: M,
-    data_authenticator: D,
-    control_authenticator: C,
-    admission: AdmissionControl,
-    metrics: Metrics,
-    shutdown: S,
-    drain_timeout: Duration,
-    events: crate::events::EventBus,
-    log_worker: crate::logging::LogWriter<L>,
-    log_flush_timeout: Duration,
-) -> io::Result<BoundPlanes>
-where
-    M: MigrationRunner,
-    D: DataPlaneService,
-    C: ControlPlaneAuthenticator,
-    S: Future<Output = io::Result<()>>,
-    L: crate::logging::LogStore,
-{
-    run_with_control_and_logging(
-        data_address,
-        control_address,
-        migrations,
-        data_authenticator,
-        AuthenticatedControl(control_authenticator),
-        admission,
-        metrics,
-        shutdown,
-        drain_timeout,
-        events,
-        log_worker,
-        log_flush_timeout,
-    )
-    .await
-}
-
-/// Runs both planes with the provider health prober, the administration service,
-/// and bounded shutdown of every background task.
-///
-/// The prober is the one task that contacts an upstream on a schedule rather than
-/// on a request, so it is joined here rather than inside a listener: a stopping
-/// process must not leave a probe in flight, and the same bounded wait that
-/// flushes the log writer bounds this one.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_health<M, D, C, S, L>(
-    data_address: SocketAddr,
-    control_address: SocketAddr,
-    migrations: M,
-    data_authenticator: D,
-    control_service: C,
-    admission: AdmissionControl,
-    metrics: Metrics,
-    shutdown: S,
-    drain_timeout: Duration,
-    events: crate::events::EventBus,
-    log_worker: crate::logging::LogWriter<L>,
-    log_flush_timeout: Duration,
-    health: crate::providers::health::HealthProber,
-) -> io::Result<BoundPlanes>
-where
-    M: MigrationRunner,
-    D: DataPlaneService,
-    C: ControlPlaneService,
-    S: Future<Output = io::Result<()>>,
-    L: crate::logging::LogStore,
-{
-    // One stop signal, so the prober and the server leave together rather than a
-    // probe racing a listener that is already closing.
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let prober = std::sync::Arc::new(health);
-    let mut prober_task = tokio::spawn(prober.clone().run(stopped));
-
-    let result = run_with_control_and_logging(
-        data_address,
-        control_address,
-        migrations,
-        data_authenticator,
-        control_service,
-        admission,
-        metrics,
-        async {
-            let result = shutdown.await;
-            let _ = stop.send(true);
-            result
-        },
-        drain_timeout,
-        events,
-        log_worker,
-        log_flush_timeout,
-    )
-    .await;
-
-    // The prober is told to stop as soon as the shutdown signal resolves, and is
-    // given the same bounded wait as the log flush so a probe that is mid-request
-    // cannot hold the process open. A probe that outlasts the bound is aborted
-    // rather than awaited, because it holds no state that anything else reads.
-    let _ = stop.send(true);
-    if tokio::time::timeout(log_flush_timeout, &mut prober_task)
-        .await
-        .is_err()
-    {
-        prober_task.abort();
-        let _ = prober_task.await;
-    }
-    result
-}
-
-/// Runs both planes with a complete administration service and bounded log shutdown.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_control_and_logging<M, D, C, S, L>(
-    data_address: SocketAddr,
-    control_address: SocketAddr,
-    migrations: M,
-    data_authenticator: D,
-    control_service: C,
-    admission: AdmissionControl,
-    metrics: Metrics,
-    shutdown: S,
-    drain_timeout: Duration,
-    events: crate::events::EventBus,
-    log_worker: crate::logging::LogWriter<L>,
-    log_flush_timeout: Duration,
-) -> io::Result<BoundPlanes>
-where
-    M: MigrationRunner,
-    D: DataPlaneService,
-    C: ControlPlaneService,
-    S: Future<Output = io::Result<()>>,
-    L: crate::logging::LogStore,
-{
-    let mut worker_task = tokio::spawn(log_worker.run());
-    let server_result = run_observed_with_control(
-        data_address,
-        control_address,
-        migrations,
-        data_authenticator,
-        control_service,
-        admission,
-        metrics,
-        shutdown,
-        drain_timeout,
-    )
-    .await;
-
-    // All connection tasks have completed or been aborted before the last
-    // composition-root bus handle closes. No synthetic completion events are
-    // made, and dropping the bus leaves the worker with nothing left to flush
-    // after, so an aborted worker leaves its own subscriber counters as the
-    // only record of what it did not persist.
-    drop(events);
-    if tokio::time::timeout(log_flush_timeout, &mut worker_task)
-        .await
-        .is_err()
-    {
-        worker_task.abort();
-        let _ = worker_task.await;
-    }
-    server_result
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_observed<M, D, C, S>(
-    data_address: SocketAddr,
-    control_address: SocketAddr,
-    migrations: M,
-    data_authenticator: D,
-    control_authenticator: C,
-    admission: AdmissionControl,
-    metrics: Metrics,
-    shutdown: S,
-    drain_timeout: Duration,
-) -> io::Result<BoundPlanes>
-where
-    M: MigrationRunner,
-    D: DataPlaneService,
-    C: ControlPlaneAuthenticator,
-    S: Future<Output = io::Result<()>>,
-{
-    run_observed_with_control(
-        data_address,
-        control_address,
-        migrations,
-        data_authenticator,
-        AuthenticatedControl(control_authenticator),
-        admission,
-        metrics,
-        shutdown,
-        drain_timeout,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_observed_with_control<M, D, C, S>(
-    data_address: SocketAddr,
-    control_address: SocketAddr,
-    migrations: M,
-    data_authenticator: D,
-    control_service: C,
-    admission: AdmissionControl,
-    metrics: Metrics,
-    shutdown: S,
-    drain_timeout: Duration,
-) -> io::Result<BoundPlanes>
-where
-    M: MigrationRunner,
-    D: DataPlaneService,
-    C: ControlPlaneService,
-    S: Future<Output = io::Result<()>>,
-{
-    migrations.run().await?;
-
-    let data_listener = TcpListener::bind(data_address).await?;
-    let control_listener = TcpListener::bind(control_address).await?;
-    let bound = BoundPlanes {
-        data: data_listener.local_addr()?,
-        control: control_listener.local_addr()?,
-    };
-
-    serve(
-        data_listener,
-        control_listener,
-        Arc::new(data_authenticator),
-        Arc::new(control_service),
-        Arc::new(admission),
-        metrics,
-        shutdown,
-        drain_timeout,
-    )
-    .await?;
-    Ok(bound)
 }
 
 #[allow(clippy::too_many_arguments)]
