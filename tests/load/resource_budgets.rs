@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, SaltString};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full};
 use hyper::header::AUTHORIZATION;
 use hyper::{Method, Request, StatusCode};
@@ -104,11 +105,11 @@ async fn control_plane_hashing_cannot_consume_data_plane_slots() {
 }
 
 #[tokio::test]
-async fn exhausted_password_work_fails_closed_as_busy() {
+async fn hashing_pressure_skips_new_lookups_and_rechecks_pending_ones() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let database = sqlite(
         &directory.path().join("busy.db"),
-        DatabaseBounds::for_tests(2),
+        DatabaseBounds::for_tests(1),
     )
     .await;
     let service = ProviderService::new(database.clone(), AesGcmCipher::new(&MASTER_KEY), false);
@@ -133,12 +134,26 @@ async fn exhausted_password_work_fails_closed_as_busy() {
         .await
         .expect("issue a credential");
     let work = PasswordWork::new(1);
+    let connection = database.auth_pool().acquire().await.unwrap();
     let authenticator = GatewayAuthenticator::new(
         database,
         AesGcmCipher::new(&MASTER_KEY),
         Argon2GatewaySecretVerifier::new(),
     )
     .with_password_work(work.clone());
+
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", issued.credential().render())
+            .parse()
+            .expect("valid header"),
+    );
+    // Pause a lookup at the only database connection. It must leave the
+    // compute slot available to other work until verification starts.
+    let pending = authenticator.authenticate(&headers);
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
 
     let (started, ready) = oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
@@ -153,22 +168,30 @@ async fn exhausted_password_work_fails_closed_as_busy() {
     });
     ready.await.unwrap();
 
-    let mut headers = hyper::HeaderMap::new();
-    headers.insert(
-        AUTHORIZATION,
-        format!("Bearer {}", issued.credential().render())
-            .parse()
-            .expect("valid header"),
-    );
+    // New work must reject synchronously while the database is still held.
     assert_eq!(
         authenticator
             .authenticate(&headers)
-            .await
-            .expect_err("compute exhaustion fails closed"),
+            .now_or_never()
+            .expect("a saturated request must not wait for a database connection")
+            .unwrap_err(),
+        GatewayAuthError::Busy
+    );
+    let mut malformed = hyper::HeaderMap::new();
+    malformed.insert(AUTHORIZATION, "Bearer malformed".parse().unwrap());
+    assert_eq!(
+        authenticator.authenticate(&malformed).await.unwrap_err(),
+        GatewayAuthError::MalformedCredential
+    );
+
+    drop(connection);
+    assert_eq!(
+        pending.await.expect_err("capacity changed during lookup"),
         GatewayAuthError::Busy
     );
     release.send(()).unwrap();
     task.await.unwrap().unwrap();
+    authenticator.authenticate(&headers).await.unwrap();
 }
 
 #[tokio::test]

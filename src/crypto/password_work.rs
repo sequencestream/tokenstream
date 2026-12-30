@@ -34,6 +34,11 @@ impl PasswordWork {
         }
     }
 
+    /// An early rejection hint only. The blocking job must still acquire a permit.
+    pub(crate) fn is_saturated(&self) -> bool {
+        self.slots.available_permits() == 0
+    }
+
     pub async fn run<F, T>(&self, work: F) -> Result<T, PasswordWorkError>
     where
         F: FnOnce() -> T + Send + 'static,

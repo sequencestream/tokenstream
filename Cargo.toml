@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Keep the full password cost in local runs and tests with optimized Argon2 code.
+[profile.dev.package.argon2]
+opt-level = 3
+
 # Stripping build-time dylibs can misalign LINKEDIT on macOS with Rust 1.97.
 [profile.release.build-override]
 strip = "none"
