@@ -7,7 +7,7 @@
 //! decrypts the upstream key. The result is an immutable snapshot that a single
 //! request or connection owns for its whole lifetime.
 //!
-//! Every call performs its own lookup: there is no application-level credential
+//! Every admitted call performs its own lookup. There is no credential
 //! cache, so an edit, disable, or key rotation is observed by the next request
 //! while already admitted work keeps its snapshot. Failures are returned before
 //! any upstream is contacted and never carry credential, hash, or ciphertext
@@ -171,6 +171,12 @@ where
         let (source, raw) = extract_credential(headers)?;
         let credential =
             GatewayCredential::parse(raw).map_err(|_| GatewayAuthError::MalformedCredential)?;
+
+        // Avoid a database round trip when no hash can start. Never hold a
+        // compute permit across I/O, and recheck admission after the lookup.
+        if self.password_work.is_saturated() {
+            return Err(GatewayAuthError::Busy);
+        }
 
         let _secret_reader = self.cipher.secret_reader().map_err(|error| match error {
             crate::crypto::CipherError::Busy => GatewayAuthError::Busy,

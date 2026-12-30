@@ -514,24 +514,32 @@ async fn expired_and_disabled_credentials_fail_before_upstream_contact() {
 
     // A credential whose expiration passes while it is stored fails new work.
     let models = support::test_models(&database, &[provider.id()]).await;
-    let soon = accounts
+    let expiring = accounts
         .create_api_key(
             CreateApiKeyRequest::new(
                 account.id(),
                 "briefly-valid".to_owned(),
                 vec![provider.id()],
                 None,
-                Some(Utc::now() + chrono::Duration::milliseconds(1)),
+                Some(Utc::now() + chrono::Duration::hours(1)),
                 ApiKeyStatus::Enabled,
             )
             .with_models(models),
         )
         .await
-        .expect("issue a credential that expires immediately");
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        .expect("issue a credential with a future expiration");
+    let headers = with_bearer(&render(&expiring));
+    authenticator.authenticate(&headers).await.unwrap();
+
+    // Advance the stored credential to its expired state without racing issuance.
+    sqlx::query("UPDATE ts_api_key SET expires_at = created_at WHERE id = ?")
+        .bind(expiring.api_key().api_key().id().get())
+        .execute(database.pool())
+        .await
+        .expect("expire the stored credential");
     assert_eq!(
         authenticator
-            .authenticate(&with_bearer(&render(&soon)))
+            .authenticate(&headers)
             .await
             .expect_err("an expired credential is rejected"),
         GatewayAuthError::KeyExpired

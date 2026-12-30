@@ -6,7 +6,9 @@ Verify an account-owned gateway credential, resolve the owning account and exact
 
 ## Design
 
-Admission happens before credential work so an overloaded process performs no hashing and no lookup ([ADR 0006](../adr/0006-fail-closed-resource-bounds.md)). After admission, authentication looks up the key identifier directly, verifies the Argon2id hash, resolves the owning account, and freezes the account, the credential, and one provider into an immutable snapshot ([ADR 0004](../adr/0004-request-local-immutable-snapshots.md), [ADR 0008](../adr/0008-secret-and-credential-model.md), [ADR 0013](../adr/0013-account-owned-data-plane-credentials.md)). There is no application-level credential cache.
+Global admission precedes credential work ([ADR 0006](../adr/0006-fail-closed-resource-bounds.md)). After validating the header and credential format, authentication rejects new requests with `503 resource_exhausted` when all data-plane hashing slots are occupied. This check precedes any database lookup, including checks of stored credential status. A request holds no hashing slot while reading configuration. It must acquire one without waiting immediately before verification, since capacity may have changed during the read.
+
+Each admitted request looks up its key identifier directly, resolves the owning account and selected provider, verifies the Argon2id hash, and freezes the account, credential, and provider into an immutable snapshot ([ADR 0004](../adr/0004-request-local-immutable-snapshots.md), [ADR 0008](../adr/0008-secret-and-credential-model.md), [ADR 0013](../adr/0013-account-owned-data-plane-credentials.md)). There is no application-level credential cache.
 
 The credential, bounded provider bindings, owning account, selected provider and bounded custom-model projection are read in one short consistent view. Every read uses authentication-reserved capacity, and the complete read, including connection acquisition and transaction completion, shares one execution deadline ([ADR 0021](../adr/0021-consistent-request-preparation-and-recoverable-key-rotation.md)). SQLite uses a read transaction; PostgreSQL explicitly uses a read-only repeatable view. The view is released before hashing, and no database transaction survives into forwarding.
 
@@ -25,30 +27,33 @@ sequenceDiagram
     participant C as Client
     participant Adm as Admission
     participant A as Authentication
-    participant S as Credential and account store
-    participant P as Provider store
+    participant S as Configuration store
 
     C->>Adm: Proxy request
     alt Admission exhausted
         Adm-->>C: 503 connection_limit_reached
     else Admitted
         Adm->>A: Request plus permit
-        alt Missing, malformed, unknown, or conflicting credential
+        alt Missing, duplicate, conflicting, or malformed credential
             A-->>C: 401, no upstream
-        else Credential disabled, expired, or its account disabled
-            A-->>C: 401 key_expired or account_disabled, no upstream
-        else Hashing or lookup budget exhausted or deadline missed
-            A-->>C: 503 resource_exhausted, no upstream
-        else Verified
-            A->>S: Lookup by key identifier, then owning account
-            S-->>A: Credential and enabled account
-            A->>P: Resolve one provider from the bindings and the selector
-            alt No provider selected or the selected provider is disabled
+        else Hashing budget already full
+            A-->>C: 503 resource_exhausted, no lookup
+        else Capacity available
+            A->>S: Read credential, owner, bindings, provider and models in one view
+            alt Lookup capacity exhausted or deadline missed
+                A-->>C: 503 resource_exhausted, no upstream
+            else Unknown, disabled or expired credential, or disabled account
+                A-->>C: 401, no upstream
+            else No provider selected or the selected provider is disabled
                 A-->>C: 400 no_provider_selected or 403 provider_disabled, no upstream
             else Selected provider is isolated or in maintenance
                 A-->>C: 503 provider_unhealthy, no upstream
-            else Resolved
-                A->>A: Verify hash, decrypt, freeze snapshot
+            else No hashing slot available after lookup
+                A-->>C: 503 resource_exhausted, no upstream
+            else Incorrect secret
+                A-->>C: 401, no upstream
+            else Verified
+                A->>A: Decrypt and freeze snapshot
                 A-->>A: Hand snapshot to routing
             end
         end
