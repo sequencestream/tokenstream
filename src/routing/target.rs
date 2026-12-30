@@ -13,9 +13,9 @@ use std::error::Error;
 use std::fmt;
 
 use hyper::Uri;
-use url::Url;
+use url::{Position, Url};
 
-use super::{ResolvedRoute, normalize_path};
+use super::ResolvedRoute;
 
 /// A failure to build an upstream request target.
 ///
@@ -63,23 +63,25 @@ pub fn build_upstream_uri(
     let origin = origin(endpoint)?;
     let prefix = base_path_prefix(endpoint.path())?;
     let path = route.path();
-    if normalize_path(path).map_err(|_| TargetError::InvalidPath)? != path {
+    if !is_normalized_path(path) {
         return Err(TargetError::InvalidPath);
+    }
+    if let Some(query) = query {
+        validate_query(query)?;
     }
 
     let mut target = String::with_capacity(
         origin.len() + prefix.len() + path.len() + query.map_or(0, |value| value.len() + 1),
     );
-    target.push_str(&origin);
+    target.push_str(origin);
     target.push_str(prefix);
     target.push_str(path);
     if let Some(query) = query {
-        validate_query(query)?;
         target.push('?');
         target.push_str(query);
     }
 
-    target.parse().map_err(|_| TargetError::InvalidPath)
+    Uri::try_from(target).map_err(|_| TargetError::InvalidPath)
 }
 
 /// Builds the request URI for one health probe.
@@ -93,14 +95,14 @@ pub fn build_upstream_uri(
 pub fn build_probe_uri(target: &Url) -> Result<Uri, TargetError> {
     let origin = origin(target)?;
     let prefix = base_path_prefix(target.path())?;
-    let mut uri = String::with_capacity(origin.len() + prefix.len());
-    uri.push_str(&origin);
+    let mut uri = String::with_capacity(origin.len() + prefix.len().max(1));
+    uri.push_str(origin);
     uri.push_str(if prefix.is_empty() { "/" } else { prefix });
-    uri.parse().map_err(|_| TargetError::InvalidPath)
+    Uri::try_from(uri).map_err(|_| TargetError::InvalidPath)
 }
 
 /// Returns the endpoint origin (`scheme://authority`) with no user information.
-fn origin(endpoint: &Url) -> Result<String, TargetError> {
+fn origin(endpoint: &Url) -> Result<&str, TargetError> {
     if !matches!(endpoint.scheme(), "http" | "https")
         || !endpoint.has_host()
         || !endpoint.username().is_empty()
@@ -110,7 +112,7 @@ fn origin(endpoint: &Url) -> Result<String, TargetError> {
     {
         return Err(TargetError::InvalidEndpoint);
     }
-    Ok(endpoint.origin().ascii_serialization())
+    Ok(&endpoint[..Position::BeforePath])
 }
 
 /// Returns the base-path prefix placed before the request path.
@@ -120,16 +122,16 @@ fn origin(endpoint: &Url) -> Result<String, TargetError> {
 /// not rooted, holds a control character, or carries a dot segment is rejected
 /// rather than clamped.
 fn base_path_prefix(path: &str) -> Result<&str, TargetError> {
-    if !path.starts_with('/') || path.chars().any(char::is_control) {
-        return Err(TargetError::InvalidPrefix);
-    }
-    if path
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-    {
+    if !is_normalized_path(path) {
         return Err(TargetError::InvalidPrefix);
     }
     Ok(path.trim_end_matches('/'))
+}
+
+fn is_normalized_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 /// Rejects a query string that is not a raw query value.
@@ -145,10 +147,10 @@ mod tests {
     use super::*;
     use crate::domain::TransportType;
 
-    fn route(path: &str) -> ResolvedRoute {
+    fn route(path: &'static str) -> ResolvedRoute {
         ResolvedRoute {
             transport: TransportType::Http,
-            path: path.to_owned(),
+            path,
         }
     }
 
@@ -224,6 +226,23 @@ mod tests {
                 Err(TargetError::InvalidQuery),
                 "expected {query:?} to be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn probe_and_request_share_the_canonical_origin() {
+        for (raw, origin) in [
+            ("https://EXAMPLE.com:443/", "https://example.com"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+            ("https://bücher.example/", "https://xn--bcher-kva.example"),
+        ] {
+            let base = endpoint(raw);
+            assert_eq!(
+                build_probe_uri(&base).unwrap().to_string(),
+                format!("{origin}/")
+            );
+            let request = build_upstream_uri(&base, &route("/v1/responses"), Some("")).unwrap();
+            assert_eq!(request.to_string(), format!("{origin}/v1/responses?"));
         }
     }
 }

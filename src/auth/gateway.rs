@@ -176,9 +176,10 @@ where
             crate::crypto::CipherError::Busy => GatewayAuthError::Busy,
             _ => GatewayAuthError::Unavailable,
         })?;
+        let selected = selection_header(headers);
         let configuration = self
             .repository
-            .gateway_configuration(credential.key_id(), selection_header(headers))
+            .gateway_configuration(credential.key_id(), selected)
             .await
             .map_err(|error| match error {
                 RepositoryError::Timeout => GatewayAuthError::Busy,
@@ -195,16 +196,16 @@ where
             return Err(GatewayAuthError::KeyExpired);
         }
 
-        let account = configuration
-            .account
-            .as_ref()
-            .ok_or(GatewayAuthError::UnknownCredential)?;
-        if account.status() == AccountStatus::Disabled {
-            return Err(GatewayAuthError::AccountDisabled);
-        }
+        let account_id = match configuration.account {
+            None => return Err(GatewayAuthError::UnknownCredential),
+            Some(account) if account.status() == AccountStatus::Disabled => {
+                return Err(GatewayAuthError::AccountDisabled);
+            }
+            Some(account) => account.id(),
+        };
 
-        let provider = configuration.provider.as_ref().ok_or_else(|| {
-            if owned.bindings().is_empty() && selection_header(headers).is_none() {
+        let provider = configuration.provider.ok_or_else(|| {
+            if owned.bindings().is_empty() && selected.is_none() {
                 GatewayAuthError::NoProviderSelected
             } else {
                 GatewayAuthError::UnknownCredential
@@ -225,12 +226,13 @@ where
             return Err(GatewayAuthError::ProviderUnhealthy);
         }
 
+        let api_key_id = api_key.id();
+        let admission = api_key.admission();
+        let (key, _) = configuration.credential.into_parts();
         let verifier = self.verifier.clone();
-        let secret = credential.secret().clone();
-        let hash = api_key.secret_hash().clone();
         let verified = match self
             .password_work
-            .run(move || verifier.verify(&secret, &hash))
+            .run(move || verifier.verify(credential.secret(), key.secret_hash()))
             .await
         {
             Ok(Ok(verified)) => verified,
@@ -247,28 +249,8 @@ where
             .cipher
             .decrypt(provider.upstream_api_key_ciphertext())
             .map_err(|_| GatewayAuthError::Unavailable)?;
-        let models = configuration.models;
-
-        // The admission bounds of both the credential and the selected provider
-        // are frozen here, with the rest of the snapshot. A later limit edit
-        // applies to new work and cannot reach what is already admitted. The
-        // model table is frozen the same way: it names models for the provider
-        // already chosen and does not choose that provider.
-        Ok((
-            Arc::new(
-                ProviderSnapshot::new(
-                    account.id(),
-                    api_key.id(),
-                    provider.id(),
-                    provider.protocol_type(),
-                    provider.endpoint().clone(),
-                    upstream_api_key,
-                )
-                .with_admission(provider.admission(), api_key.admission())
-                .with_health(provider.health()),
-            ),
-            models,
-        ))
+        let snapshot = provider.into_snapshot(account_id, api_key_id, admission, upstream_api_key);
+        Ok((Arc::new(snapshot), configuration.models))
     }
 }
 
@@ -297,45 +279,34 @@ impl<R, C, V> fmt::Debug for GatewayAuthenticator<R, C, V> {
 /// duplicate; both headers together are a conflict. The returned value borrows
 /// from `headers` and is not yet bounds-checked for character set.
 fn extract_credential(headers: &HeaderMap) -> Result<(CredentialSource, &str), GatewayAuthError> {
-    let authorization_count = headers.get_all(AUTHORIZATION).iter().count();
-    let api_key_count = headers.get_all(ANTHROPIC_CREDENTIAL_HEADER).iter().count();
-
-    match (authorization_count, api_key_count) {
-        (0, 0) => return Err(GatewayAuthError::MissingCredential),
-        (count, _) if count > 1 => return Err(GatewayAuthError::DuplicateCredential),
-        (_, count) if count > 1 => return Err(GatewayAuthError::DuplicateCredential),
-        (1, 1) => return Err(GatewayAuthError::ConflictingCredential),
-        _ => {}
+    let mut authorization = headers.get_all(AUTHORIZATION).iter();
+    let mut api_key = headers.get_all(ANTHROPIC_CREDENTIAL_HEADER).iter();
+    let first = (authorization.next(), api_key.next());
+    if authorization.next().is_some() || api_key.next().is_some() {
+        return Err(GatewayAuthError::DuplicateCredential);
     }
 
-    if authorization_count == 1 {
-        let value = headers
-            .get(AUTHORIZATION)
-            .expect("authorization header is present exactly once");
-        let rendered = value
-            .to_str()
-            .map_err(|_| GatewayAuthError::MalformedCredential)?;
-        if rendered.len() > MAX_AUTHORIZATION_LEN {
-            return Err(GatewayAuthError::MalformedCredential);
+    match first {
+        (None, None) => Err(GatewayAuthError::MissingCredential),
+        (Some(_), Some(_)) => Err(GatewayAuthError::ConflictingCredential),
+        (Some(value), None) if value.len() <= MAX_AUTHORIZATION_LEN => {
+            let (scheme, credential) = value
+                .to_str()
+                .ok()
+                .and_then(|value| value.split_once(' '))
+                .ok_or(GatewayAuthError::MalformedCredential)?;
+            if !scheme.eq_ignore_ascii_case(BEARER_SCHEME) {
+                return Err(GatewayAuthError::MalformedCredential);
+            }
+            Ok((CredentialSource::Authorization, credential))
         }
-        let (scheme, credential) = rendered
-            .split_once(' ')
-            .ok_or(GatewayAuthError::MalformedCredential)?;
-        if !scheme.eq_ignore_ascii_case(BEARER_SCHEME) {
-            return Err(GatewayAuthError::MalformedCredential);
+        (None, Some(value)) if value.len() <= MAX_GATEWAY_CREDENTIAL_LEN => {
+            let credential = value
+                .to_str()
+                .map_err(|_| GatewayAuthError::MalformedCredential)?;
+            Ok((CredentialSource::ApiKey, credential))
         }
-        Ok((CredentialSource::Authorization, credential))
-    } else {
-        let value = headers
-            .get(ANTHROPIC_CREDENTIAL_HEADER)
-            .expect("api key header is present exactly once");
-        let rendered = value
-            .to_str()
-            .map_err(|_| GatewayAuthError::MalformedCredential)?;
-        if rendered.len() > MAX_GATEWAY_CREDENTIAL_LEN {
-            return Err(GatewayAuthError::MalformedCredential);
-        }
-        Ok((CredentialSource::ApiKey, rendered))
+        _ => Err(GatewayAuthError::MalformedCredential),
     }
 }
 
@@ -405,6 +376,15 @@ mod tests {
         assert_eq!(
             extract_credential(&conflicting),
             Err(GatewayAuthError::ConflictingCredential)
+        );
+
+        conflicting.append(
+            ANTHROPIC_CREDENTIAL_HEADER,
+            HeaderValue::from_static("extra"),
+        );
+        assert_eq!(
+            extract_credential(&conflicting),
+            Err(GatewayAuthError::DuplicateCredential)
         );
     }
 

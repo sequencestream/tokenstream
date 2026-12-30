@@ -230,7 +230,7 @@ where
         repository,
         NewAccount::new(
             format!("{prefix}-account"),
-            PasswordHash::new("hash"),
+            PasswordHash::new("owner-hash"),
             AccountRole::User,
             AccountStatus::Enabled,
             false,
@@ -282,6 +282,20 @@ where
         .await
         .expect("read the gateway configuration")
         .expect("the credential exists");
+    let owner = configuration
+        .account
+        .as_ref()
+        .expect("the credential owner");
+    assert_eq!(owner.id(), account.id());
+    assert_eq!(owner.name(), account.name());
+    assert_eq!(owner.role(), account.role());
+    assert_eq!(owner.status(), account.status());
+    assert_eq!(owner.password_hash(), account.password_hash());
+    let stored_key = configuration.credential.api_key();
+    assert_eq!(stored_key.id(), created.api_key().id());
+    assert_eq!(stored_key.name(), created.api_key().name());
+    assert_eq!(stored_key.secret_hash(), created.api_key().secret_hash());
+    assert_eq!(configuration.credential.bindings(), created.bindings());
     assert_eq!(
         configuration.models.lookup("coding"),
         ModelLookup::Upstream("gpt-5.2-codex")

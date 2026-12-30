@@ -1153,6 +1153,13 @@ pub struct ModelTable {
 }
 
 impl ModelTable {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity),
+            default: None,
+        }
+    }
+
     /// Records one custom model and, when it has one, its upstream model here.
     pub fn insert(&mut self, name: String, upstream: Option<String>, is_default: bool) {
         if is_default {
@@ -1283,6 +1290,25 @@ impl Provider {
     /// The admission bounds this provider carries.
     pub fn admission(&self) -> ProviderAdmission {
         self.admission
+    }
+
+    pub(crate) fn into_snapshot(
+        self,
+        account_id: AccountId,
+        api_key_id: ApiKeyId,
+        admission: CredentialAdmission,
+        upstream_api_key: SecretString,
+    ) -> ProviderSnapshot {
+        ProviderSnapshot::new(
+            account_id,
+            api_key_id,
+            self.id,
+            self.protocol_type,
+            self.endpoint,
+            upstream_api_key,
+        )
+        .with_admission(self.admission, admission)
+        .with_health(self.health)
     }
 
     pub fn created_at(&self) -> DateTime<Utc> {

@@ -822,6 +822,9 @@ struct PathCollector {
 impl<'ast> Visit<'ast> for PathCollector {
     fn visit_item_mod(&mut self, _node: &'ast ItemMod) {}
 
+    // A visibility path such as pub(crate) only names the scope of an item.
+    fn visit_visibility(&mut self, _node: &'ast syn::Visibility) {}
+
     fn visit_path(&mut self, node: &'ast syn::Path) {
         self.paths.push(node.clone());
         visit::visit_path(self, node);
@@ -969,7 +972,7 @@ fn legal_paths_and_edges_are_accepted() {
         ),
         (
             "src/domain.rs",
-            "pub struct Value; #[macro_export] macro_rules! domain_value { () => { 1 } }",
+            "pub(crate) struct Value; #[macro_export] macro_rules! domain_value { () => { 1 } }",
         ),
         (
             "src/auth.rs",
@@ -994,7 +997,10 @@ fn representative_forbidden_edges_are_rejected() {
             "pub mod admin; pub mod domain; pub mod events; pub mod logging; pub mod provider_models; pub mod persistence; pub mod proxy;",
         ),
         ("src/admin.rs", "pub struct Api;"),
-        ("src/domain.rs", "pub struct Value;"),
+        (
+            "src/domain.rs",
+            "pub(crate) struct Value(crate::admin::Api);",
+        ),
         (
             "src/events.rs",
             "use crate::{logging::Writer, persistence::Store}; pub struct Bus(Writer, Store);",
@@ -1020,6 +1026,7 @@ fn representative_forbidden_edges_are_rejected() {
         ("proxy.http", Class::ProxyForwarding),
     ];
     let violations = check_tree(temp.path(), &classes);
+    assert!(has_code(&violations, "E_DOMAIN_BOUNDARY"));
     assert!(has_code(&violations, "E_PROXY_BOUNDARY"));
     assert!(has_code(&violations, "E_EVENT_BOUNDARY"));
 }

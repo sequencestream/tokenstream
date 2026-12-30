@@ -39,7 +39,7 @@ use crate::config::Config;
 use crate::domain::{ProviderSnapshot, RequestId};
 use crate::events::{EventBus, ObservedBody, RequestLifecycle, observe_response};
 use crate::proxy::error::GatewayError;
-use crate::proxy::headers::{build_downstream_response_headers, build_upstream_request_headers};
+use crate::proxy::headers::{rewrite_request_headers, strip_hop_by_hop};
 use crate::routing::{ResolvedRoute, build_upstream_uri};
 use crate::telemetry::Metrics;
 
@@ -155,7 +155,7 @@ where
         let uri = build_upstream_uri(snapshot.endpoint(), route, query)?;
 
         let (parts, body) = request.into_parts();
-        let headers = build_upstream_request_headers(snapshot, &parts.headers, downstream_peer)?;
+        let headers = rewrite_request_headers(snapshot, parts.headers, downstream_peer)?;
 
         let mut upstream = Request::builder()
             .method(parts.method)
@@ -247,7 +247,7 @@ pub fn relay_response(
     idle_timeout: Duration,
 ) -> Response<IdleTimeoutBody<Incoming>> {
     let (mut parts, body) = upstream.into_parts();
-    parts.headers = build_downstream_response_headers(&parts.headers);
+    strip_hop_by_hop(&mut parts.headers);
     Response::from_parts(parts, IdleTimeoutBody::new(body, idle_timeout))
 }
 
