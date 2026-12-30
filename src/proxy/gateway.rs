@@ -164,7 +164,7 @@ impl Gateway {
         mut request: Request<Incoming>,
         peer: SocketAddr,
         permit: AdmissionPermit,
-        id: RequestId,
+        id: &RequestId,
     ) -> Result<Exchange, PreparationFailure> {
         // A request that never resolves a route has no transport, so every
         // failure this can return carries the transport it was decided under.
@@ -202,10 +202,9 @@ impl Gateway {
                 align_content_length(&mut parts.headers, rewritten.size_hint());
             }
             let request = Request::from_parts(parts, rewritten);
-            let slots = Arc::new(
-                self.admit_layers(&snapshot, transport)
-                    .map_err(PreparationFailure::Refused)?,
-            );
+            let slots = self
+                .admit_layers(&snapshot, transport)
+                .map_err(PreparationFailure::Refused)?;
             let mut lifecycle = RequestLifecycle::start(
                 self.events.clone(),
                 self.metrics.clone(),
@@ -225,7 +224,7 @@ impl Gateway {
                 }
                 Err(error) => {
                     lifecycle.complete(None, Some(error.category()));
-                    return Ok((error_response(error, &id), None));
+                    return Ok((error_response(error, id), None));
                 }
             };
             return Ok((
@@ -233,7 +232,7 @@ impl Gateway {
                     boxed(PermittedBody {
                         inner: body,
                         _permit: permit,
-                        _slots: Arc::clone(&slots),
+                        _slots: slots,
                     })
                 }),
                 None,
@@ -247,7 +246,6 @@ impl Gateway {
         let slots = self
             .admit_layers(&snapshot, transport)
             .map_err(PreparationFailure::Refused)?;
-        let slots = Arc::new(slots);
         let mut lifecycle = RequestLifecycle::start(
             self.events.clone(),
             self.metrics.clone(),
@@ -273,7 +271,7 @@ impl Gateway {
                 // The lifecycle records this terminal point itself, including
                 // the exchange outcome, so the caller must not count it again.
                 lifecycle.complete(None, Some(error.category()));
-                return Ok((error_response(error, &id), None));
+                return Ok((error_response(error, id), None));
             }
         };
         let status = response.status();
@@ -284,7 +282,7 @@ impl Gateway {
                     boxed(PermittedBody {
                         inner,
                         _permit: permit,
-                        _slots: Arc::clone(&slots),
+                        _slots: slots,
                     })
                 }),
                 None,
@@ -351,44 +349,30 @@ impl Gateway {
         // the fact an operator acts on: a credential whose rate allowance is
         // exhausted and a provider whose concurrency bound is full are the same
         // visible symptom and two different fixes.
-        let acquired = (|| -> Result<LayeredSlots, GatewayError> {
-            let provider_concurrency = provider
-                .acquire_concurrency()
-                .map_err(|rejection| self.refuse(rejection, RejectionLayer::ProviderConcurrency))?;
-            let credential_concurrency = credential.acquire_concurrency().map_err(|rejection| {
-                self.refuse(rejection, RejectionLayer::CredentialConcurrency)
-            })?;
-            let credential_websockets = if transport == TransportType::WebSocket {
-                credential.acquire_websocket().map_err(|rejection| {
-                    self.refuse(rejection, RejectionLayer::CredentialWebSockets)
-                })?
-            } else {
-                None
-            };
-            provider
-                .acquire_rate()
-                .map_err(|rejection| self.refuse(rejection, RejectionLayer::ProviderRate))?;
+        let provider_concurrency = provider
+            .acquire_concurrency()
+            .map_err(|rejection| self.refuse(rejection, RejectionLayer::ProviderConcurrency))?;
+        let credential_concurrency = credential
+            .acquire_concurrency()
+            .map_err(|rejection| self.refuse(rejection, RejectionLayer::CredentialConcurrency))?;
+        let credential_websockets = if transport == TransportType::WebSocket {
             credential
-                .acquire_rate()
-                .map_err(|rejection| self.refuse(rejection, RejectionLayer::CredentialRate))?;
-            Ok(LayeredSlots::new(
-                provider_concurrency,
-                credential_concurrency,
-                credential_websockets,
-            ))
-        })();
-
-        match acquired {
-            Ok(slots) => Ok(slots),
-            Err(error) => {
-                // A refusal at any layer drops the slots taken before it, and
-                // releases a registry entry whose bound is now lifted. The
-                // error was already the sanitized one the layer refusal maps
-                // to, so it is returned unchanged.
-                credential.finish();
-                Err(error)
-            }
-        }
+                .acquire_websocket()
+                .map_err(|rejection| self.refuse(rejection, RejectionLayer::CredentialWebSockets))?
+        } else {
+            None
+        };
+        provider
+            .acquire_rate()
+            .map_err(|rejection| self.refuse(rejection, RejectionLayer::ProviderRate))?;
+        credential
+            .acquire_rate()
+            .map_err(|rejection| self.refuse(rejection, RejectionLayer::CredentialRate))?;
+        Ok(LayeredSlots::new(
+            provider_concurrency,
+            credential_concurrency,
+            credential_websockets,
+        ))
     }
 }
 
@@ -405,13 +389,13 @@ impl crate::DataPlaneService for Gateway {
         metrics: Metrics,
     ) -> Exchange {
         let started = std::time::Instant::now();
-        let mut result = match self.forward(request, peer, permit, id.clone()).await {
+        let result = match self.forward(request, peer, permit, &id).await {
             Ok(result) => result,
             Err(failure) => {
                 let (error, transport) = match failure {
                     PreparationFailure::Failed(error, transport) => (error, transport),
                     PreparationFailure::Refused(error) => {
-                        return with_request_id((error_response(error, &id), None), &id);
+                        return (error_response(error, &id), None);
                     }
                 };
                 // Health isolation is a refusal before an exchange exists. It
@@ -419,7 +403,7 @@ impl crate::DataPlaneService for Gateway {
                 // or inflate the gateway-failure rate.
                 if error.category() == ProxyFailureCategory::ProviderUnhealthy {
                     metrics.record_health_refusal();
-                    return with_request_id((error_response(error, &id), None), &id);
+                    return (error_response(error, &id), None);
                 }
                 // Every gateway-originated failure classifies through the error
                 // contract, so no failure the exposition has a series for goes
@@ -434,11 +418,7 @@ impl crate::DataPlaneService for Gateway {
                 (error_response(error, &id), None)
             }
         };
-        result.0.headers_mut().insert(
-            "x-request-id",
-            id.as_str().parse().expect("generated request ID"),
-        );
-        result
+        with_request_id(result, &id)
     }
 }
 
@@ -464,7 +444,7 @@ struct PermittedBody<B> {
     _permit: AdmissionPermit,
     /// Held for the whole exchange alongside the global permit, so a layered
     /// slot is released exactly when the response body is dropped.
-    _slots: Arc<LayeredSlots>,
+    _slots: LayeredSlots,
 }
 impl<B: Body<Data = Bytes> + Unpin> Body for PermittedBody<B> {
     type Data = Bytes;

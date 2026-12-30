@@ -18,15 +18,14 @@
 //! stream or connection that is already admitted.
 //!
 //! A dimension that carries no bound holds no counter at all: an unbounded
-//! entity is never entered in the registry. A gate whose holders have all
-//! finished is dropped again, so counter state is bounded by the number of
-//! limited entities rather than by traffic.
+//! entity is never entered in the registry. A lifted limit removes its gate on lookup.
+//! In-flight requests retain their slots independently of the registry.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::domain::{ApiKeyId, CredentialAdmission, ProviderAdmission, ProviderId};
 use crate::proxy::error::GatewayError;
@@ -133,46 +132,40 @@ struct Bounds {
 }
 
 impl Gate {
-    /// Builds the gate for a bounded entity.
-    fn new(
-        max_concurrent_requests: Option<u32>,
-        max_requests_per_second: Option<u32>,
-        max_websockets: Option<u32>,
-    ) -> Option<Self> {
-        if max_concurrent_requests.is_none()
-            && max_requests_per_second.is_none()
-            && max_websockets.is_none()
-        {
-            return None;
+    fn new(bounds: Bounds) -> Self {
+        let slots = |limit: u32| Arc::new(Semaphore::new(limit as usize));
+        Self {
+            bounds,
+            concurrency: bounds.concurrency.map(slots),
+            rate: bounds.rate.map(|limit| Mutex::new(RateBucket::new(limit))),
+            websockets: bounds.websockets.map(slots),
         }
-        Some(Self {
-            bounds: Bounds {
-                concurrency: max_concurrent_requests,
-                rate: max_requests_per_second,
-                websockets: max_websockets,
-            },
-            concurrency: max_concurrent_requests
-                .map(|bound| Arc::new(Semaphore::new(bound as usize))),
-            rate: max_requests_per_second.map(|bound| Mutex::new(RateBucket::new(bound))),
-            websockets: max_websockets.map(|bound| Arc::new(Semaphore::new(bound as usize))),
+    }
+}
+
+fn acquire_slot(slots: Option<&Arc<Semaphore>>) -> Result<Option<LayerPermit>, LayerRejection> {
+    slots
+        .map(|slots| {
+            Arc::clone(slots)
+                .try_acquire_owned()
+                .map(|permit| LayerPermit { _permit: permit })
+                .map_err(|_| LayerRejection::Concurrency)
         })
-    }
+        .transpose()
+}
 
-    /// Whether this gate already counts the given bounds.
-    fn matches(&self, bounds: Bounds) -> bool {
-        self.bounds == bounds
-    }
-
-    fn concurrency(&self) -> Option<Arc<Semaphore>> {
-        self.concurrency.clone()
-    }
-
-    fn websockets(&self) -> Option<Arc<Semaphore>> {
-        self.websockets.clone()
-    }
-
-    fn rate(&self) -> Option<&Mutex<RateBucket>> {
-        self.rate.as_ref()
+fn acquire_rate(gate: Option<&Gate>) -> Result<(), LayerRejection> {
+    let Some(bucket) = gate.and_then(|gate| gate.rate.as_ref()) else {
+        return Ok(());
+    };
+    if bucket
+        .lock()
+        .expect("rate bucket lock")
+        .take(Instant::now())
+    {
+        Ok(())
+    } else {
+        Err(LayerRejection::Rate)
     }
 }
 
@@ -208,23 +201,19 @@ impl<K: Eq + std::hash::Hash + Copy> GateRegistry<K> {
     /// first requests for the same entity and bounds cannot create two gates and
     /// each end up seeing half the traffic.
     fn gate(&self, key: K, bounds: Bounds) -> Option<Arc<Gate>> {
+        let mut gates = self.gates.lock().expect("gate registry lock");
         if bounds == Bounds::default() {
-            // An entity that carries no bound needs no counter state at all,
-            // and any state it left behind is released now.
-            self.forget(key);
+            // Only lookup may retire a gate. A later rejection could otherwise
+            // erase a new limit installed by a concurrent request.
+            gates.remove(&key);
             return None;
         }
-        let mut gates = self.gates.lock().expect("gate registry lock");
         if let Some(gate) = gates.get(&key)
-            && gate.matches(bounds)
+            && gate.bounds == bounds
         {
             return Some(Arc::clone(gate));
         }
-        let gate = Arc::new(Gate::new(
-            bounds.concurrency,
-            bounds.rate,
-            bounds.websockets,
-        )?);
+        let gate = Arc::new(Gate::new(bounds));
         gates.insert(key, Arc::clone(&gate));
         Some(gate)
     }
@@ -233,10 +222,6 @@ impl<K: Eq + std::hash::Hash + Copy> GateRegistry<K> {
     /// that observes whether that state stays bounded.
     fn len(&self) -> usize {
         self.gates.lock().expect("gate registry lock").len()
-    }
-
-    fn forget(&self, key: K) {
-        self.gates.lock().expect("gate registry lock").remove(&key);
     }
 }
 
@@ -293,8 +278,7 @@ impl LayeredAdmission {
         admission: CredentialAdmission,
     ) -> CredentialLayers<'_> {
         CredentialLayers {
-            registry: &self.credentials,
-            key: api_key_id,
+            _registry: std::marker::PhantomData,
             gate: self.credentials.gate(
                 api_key_id,
                 Bounds {
@@ -316,72 +300,42 @@ pub struct ProviderLayers {
 impl ProviderLayers {
     /// Takes a provider concurrency slot, or refuses immediately.
     pub fn acquire_concurrency(&self) -> Result<Option<LayerPermit>, LayerRejection> {
-        let Some(slots) = self.gate.as_ref().and_then(|gate| gate.concurrency()) else {
-            return Ok(None);
-        };
-        match Arc::clone(&slots).try_acquire_owned() {
-            Ok(permit) => Ok(Some(LayerPermit { _permit: permit })),
-            Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => {
-                Err(LayerRejection::Concurrency)
-            }
-        }
+        acquire_slot(
+            self.gate
+                .as_ref()
+                .and_then(|gate| gate.concurrency.as_ref()),
+        )
     }
 
     /// Consumes one unit of the provider's rate allowance, or refuses
     /// immediately.
     pub fn acquire_rate(&self) -> Result<(), LayerRejection> {
-        let Some(bucket) = self.gate.as_ref().and_then(|gate| gate.rate()) else {
-            return Ok(());
-        };
-        if bucket
-            .lock()
-            .expect("rate bucket lock")
-            .take(Instant::now())
-        {
-            Ok(())
-        } else {
-            Err(LayerRejection::Rate)
-        }
+        acquire_rate(self.gate.as_deref())
     }
 }
 
 /// The layers that apply to one credential.
 #[derive(Debug)]
 pub struct CredentialLayers<'a> {
-    registry: &'a GateRegistry<ApiKeyId>,
-    key: ApiKeyId,
+    // Preserve the public handle lifetime without retaining registry access.
+    _registry: std::marker::PhantomData<&'a LayeredAdmission>,
     gate: Option<Arc<Gate>>,
 }
 
 impl CredentialLayers<'_> {
     /// Takes a credential concurrency slot, or refuses immediately.
     pub fn acquire_concurrency(&self) -> Result<Option<LayerPermit>, LayerRejection> {
-        let Some(slots) = self.gate.as_ref().and_then(|gate| gate.concurrency()) else {
-            return Ok(None);
-        };
-        match Arc::clone(&slots).try_acquire_owned() {
-            Ok(permit) => Ok(Some(LayerPermit { _permit: permit })),
-            Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => {
-                Err(LayerRejection::Concurrency)
-            }
-        }
+        acquire_slot(
+            self.gate
+                .as_ref()
+                .and_then(|gate| gate.concurrency.as_ref()),
+        )
     }
 
     /// Consumes one unit of the credential's rate allowance, or refuses
     /// immediately.
     pub fn acquire_rate(&self) -> Result<(), LayerRejection> {
-        let Some(bucket) = self.gate.as_ref().and_then(|gate| gate.rate()) else {
-            return Ok(());
-        };
-        if bucket
-            .lock()
-            .expect("rate bucket lock")
-            .take(Instant::now())
-        {
-            Ok(())
-        } else {
-            Err(LayerRejection::Rate)
-        }
+        acquire_rate(self.gate.as_deref())
     }
 
     /// Takes one of the credential's long-lived WebSocket connection slots, or
@@ -390,28 +344,12 @@ impl CredentialLayers<'_> {
     /// The slot is held for the connection's whole lifetime, so a client cannot
     /// exceed its bound by opening sockets faster than they close.
     pub fn acquire_websocket(&self) -> Result<Option<LayerPermit>, LayerRejection> {
-        let Some(slots) = self.gate.as_ref().and_then(|gate| gate.websockets()) else {
-            return Ok(None);
-        };
-        match Arc::clone(&slots).try_acquire_owned() {
-            Ok(permit) => Ok(Some(LayerPermit { _permit: permit })),
-            Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => {
-                Err(LayerRejection::Concurrency)
-            }
-        }
+        acquire_slot(self.gate.as_ref().and_then(|gate| gate.websockets.as_ref()))
     }
 
-    /// Releases the registry entry when this credential carries no bound at
-    /// all, so a lifted limit hands back its counter state immediately.
-    ///
-    /// A rejection at a later layer calls this so a request that was refused
-    /// does not leave an entry behind for a credential whose only bound is the
-    /// one it just failed to take.
-    pub fn finish(&self) {
-        if self.gate.is_none() {
-            self.registry.forget(self.key);
-        }
-    }
+    /// Retained for callers that explicitly finish a rejected attempt.
+    /// Lookup already retired any lifted limit and permits release on drop.
+    pub fn finish(&self) {}
 }
 
 /// A held slot in a layered concurrency dimension.
@@ -458,5 +396,30 @@ impl LayeredSlots {
             credential_concurrency,
             credential_websockets,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finishing_an_unbounded_attempt_cannot_erase_a_new_credential_limit() {
+        let admission = LayeredAdmission::new();
+        let id = ApiKeyId::try_from(1).unwrap();
+        let limited = CredentialAdmission::new(Some(1), None, None).unwrap();
+        let old = admission.credential_layers(id, CredentialAdmission::default());
+        let current = admission.credential_layers(id, limited);
+        let slot = current.acquire_concurrency().unwrap().unwrap();
+        old.finish();
+        let next = admission.credential_layers(id, limited);
+        assert!(matches!(
+            next.acquire_concurrency(),
+            Err(LayerRejection::Concurrency)
+        ));
+        drop(slot);
+        assert!(next.acquire_concurrency().unwrap().is_some());
+        admission.credential_layers(id, CredentialAdmission::default());
+        assert_eq!(admission.tracked_entities(), 0);
     }
 }
