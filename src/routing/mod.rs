@@ -11,6 +11,7 @@
 //! for another, and a WebSocket upgrade is accepted only on the one route that
 //! supports it.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
@@ -136,7 +137,7 @@ impl Error for RouteError {}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedRoute {
     transport: TransportType,
-    path: String,
+    path: &'static str,
 }
 
 impl ResolvedRoute {
@@ -147,7 +148,7 @@ impl ResolvedRoute {
 
     /// The normalized request path, without a query string.
     pub fn path(&self) -> &str {
-        &self.path
+        self.path
     }
 }
 
@@ -188,10 +189,10 @@ pub fn resolve_route(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<ResolvedRoute, RouteError> {
-    let normalized = normalize_path(path).map_err(|_| RouteError::UnsupportedRoute)?;
+    let normalized = normalized_path(path).map_err(|_| RouteError::UnsupportedRoute)?;
 
     if is_upgrade_attempt(headers) {
-        return resolve_upgrade(protocol_type, method, normalized, headers);
+        return resolve_upgrade(protocol_type, method, &normalized, headers);
     }
 
     let matched = ROUTE_ALLOWLIST.iter().find(|rule| {
@@ -200,7 +201,7 @@ pub fn resolve_route(
     match matched {
         Some(rule) => Ok(ResolvedRoute {
             transport: rule.transport,
-            path: normalized,
+            path: rule.path,
         }),
         None => Err(RouteError::UnsupportedRoute),
     }
@@ -214,7 +215,7 @@ pub fn resolve_route(
 fn resolve_upgrade(
     protocol_type: ProtocolType,
     method: &Method,
-    normalized: String,
+    normalized: &str,
     headers: &HeaderMap,
 ) -> Result<ResolvedRoute, RouteError> {
     if !is_websocket_upgrade(headers) {
@@ -228,7 +229,7 @@ fn resolve_upgrade(
     }
     Ok(ResolvedRoute {
         transport: WEBSOCKET_ROUTE.transport,
-        path: normalized,
+        path: WEBSOCKET_ROUTE.path,
     })
 }
 
@@ -239,6 +240,10 @@ fn resolve_upgrade(
 /// allowed path; a path that would escape the root is rejected instead of being
 /// clamped or rewritten.
 pub fn normalize_path(path: &str) -> Result<String, PathNormalizationError> {
+    normalized_path(path).map(Cow::into_owned)
+}
+
+fn normalized_path(path: &str) -> Result<Cow<'_, str>, PathNormalizationError> {
     if !path.starts_with('/') {
         return Err(PathNormalizationError::NotAbsolute);
     }
@@ -246,27 +251,27 @@ pub fn normalize_path(path: &str) -> Result<String, PathNormalizationError> {
         return Err(PathNormalizationError::ControlCharacter);
     }
 
-    let mut segments: Vec<&str> = Vec::new();
-    let mut remainder = path.split('/');
-    remainder.next();
-    for segment in remainder {
-        match segment {
-            "." => {}
-            ".." => {
-                if segments.pop().is_none() {
-                    return Err(PathNormalizationError::EscapesRoot);
-                }
-            }
-            other => segments.push(other),
-        }
+    if !path.contains("/.") {
+        return Ok(Cow::Borrowed(path));
     }
 
     let mut normalized = String::with_capacity(path.len());
-    for segment in segments {
-        normalized.push('/');
-        normalized.push_str(segment);
+    for segment in path.split('/').skip(1) {
+        match segment {
+            "." => {}
+            ".." => {
+                let start = normalized
+                    .rfind('/')
+                    .ok_or(PathNormalizationError::EscapesRoot)?;
+                normalized.truncate(start);
+            }
+            other => {
+                normalized.push('/');
+                normalized.push_str(other);
+            }
+        }
     }
-    Ok(normalized)
+    Ok(Cow::Owned(normalized))
 }
 
 /// Reports whether the request asks for a protocol upgrade at all.
@@ -409,6 +414,24 @@ mod tests {
                 .expect("normalized route matches")
                 .transport(),
             TransportType::Http
+        );
+    }
+
+    #[test]
+    fn normalization_preserves_empty_segments_and_literal_dots() {
+        for (path, expected) in [
+            ("/", "/"),
+            ("/v1//responses/", "/v1//responses/"),
+            ("/v1//../responses", "/v1/responses"),
+            ("/v1/.hidden/..././%2E", "/v1/.hidden/.../%2E"),
+            ("/v1/子路径/../responses", "/v1/responses"),
+            ("/v1/..", ""),
+        ] {
+            assert_eq!(normalize_path(path).unwrap(), expected);
+        }
+        assert_eq!(
+            normalize_path("/v1/../.."),
+            Err(PathNormalizationError::EscapesRoot)
         );
     }
 

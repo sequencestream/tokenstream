@@ -18,11 +18,11 @@ use crate::domain::{ModelRewriteFailure, ModelTable, ProviderSnapshot, RequestId
 use crate::events::{EventBus, RequestLifecycle, observe_response};
 use crate::model_rewrite::{PrepareError, prepare, rewrite_text};
 use crate::persistence::Database;
-use crate::proxy::admission::{AdmissionPermit, ProxyLimits};
+use crate::proxy::admission::AdmissionPermit;
 use crate::proxy::error::{ERROR_CONTENT_TYPE, GatewayError};
 use crate::proxy::http::HttpProxy;
 use crate::proxy::layered::{LayerRejection, LayeredAdmission, LayeredSlots};
-use crate::proxy::websocket::{ClientTextMap, RelayOutcome, WebSocketProxy};
+use crate::proxy::websocket::{ClientTextMap, WebSocketProxy};
 use crate::routing::resolve_route;
 use crate::telemetry::{
     ExchangeOutcome, Metrics, ProxyFailureCategory, RejectionLayer, RejectionReason,
@@ -56,12 +56,10 @@ fn text_map(table: ModelTable) -> ClientTextMap {
 /// An exact remaining size is written back so the upstream still sees one
 /// length. An inexact body is left without a length and is sent in chunks.
 fn align_content_length(headers: &mut HeaderMap, hint: SizeHint) {
-    headers.remove(CONTENT_LENGTH);
-    let Some(exact) = hint.exact() else {
-        return;
-    };
-    if let Ok(value) = HeaderValue::from_str(&exact.to_string()) {
-        headers.insert(CONTENT_LENGTH, value);
+    if let Some(exact) = hint.exact() {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(exact));
+    } else {
+        headers.remove(CONTENT_LENGTH);
     }
 }
 
@@ -134,20 +132,8 @@ impl Gateway {
                 Argon2GatewaySecretVerifier::new(),
             )
             .with_password_work(work),
-            http: HttpProxy::with_pool(
-                config.upstream_connect_timeout(),
-                config.upstream_header_timeout(),
-                config.stream_idle_timeout(),
-                config.http_buffer_bytes(),
-                config.upstream_idle_per_host(),
-                config.upstream_pool_idle_timeout(),
-            ),
-            websocket: WebSocketProxy::new(
-                config.upstream_connect_timeout(),
-                config.upstream_header_timeout(),
-                config.stream_idle_timeout(),
-                &ProxyLimits::from_config(config),
-            ),
+            http: HttpProxy::from_config(config),
+            websocket: WebSocketProxy::from_config(config),
             events,
             metrics,
             admission: LayeredAdmission::new(),
@@ -176,15 +162,16 @@ impl Gateway {
             .prepare(request.headers())
             .await
             .map_err(|error| PreparationFailure::Failed(GatewayError::from(error), transport))?;
+        // Keep the original query available while the proxy consumes the request.
+        let uri = std::mem::take(request.uri_mut());
         let route = resolve_route(
             snapshot.protocol_type(),
             request.method(),
-            request.uri().path(),
+            uri.path(),
             request.headers(),
         )
         .map_err(|error| PreparationFailure::Failed(GatewayError::from(error), transport))?;
         let transport = route.transport();
-        let query = request.uri().query().map(str::to_owned);
 
         if transport == TransportType::Http {
             // Rewrite before admission so a model the credential or the selected
@@ -205,27 +192,22 @@ impl Gateway {
             let slots = self
                 .admit_layers(&snapshot, transport)
                 .map_err(PreparationFailure::Refused)?;
-            let mut lifecycle = RequestLifecycle::start(
-                self.events.clone(),
-                self.metrics.clone(),
-                id.clone(),
-                &snapshot,
-                &route,
-            )
-            .observe_http();
             let response = match self
                 .http
-                .forward(&snapshot, &route, query.as_deref(), peer, request)
+                .forward_logged(
+                    &snapshot,
+                    &route,
+                    uri.query(),
+                    peer,
+                    request,
+                    self.events.clone(),
+                    self.metrics.clone(),
+                    id.clone(),
+                )
                 .await
             {
-                Ok(upstream) => {
-                    lifecycle.observe_upstream(Some(upstream.status()));
-                    observe_response(self.http.relay_response(upstream), lifecycle)
-                }
-                Err(error) => {
-                    lifecycle.complete(None, Some(error.category()));
-                    return Ok((error_response(error, id), None));
-                }
+                Ok(response) => response,
+                Err(error) => return Ok((error_response(error, id), None)),
             };
             return Ok((
                 response.map(|body| {
@@ -259,7 +241,7 @@ impl Gateway {
             .prepare(
                 &snapshot,
                 &route,
-                query.as_deref(),
+                uri.query(),
                 peer,
                 &mut request,
                 Some(text_map(models)),
@@ -292,16 +274,7 @@ impl Gateway {
                     let _permit = permit;
                     let _slots = slots;
                     let outcome = relay.await;
-                    let error = match outcome {
-                        RelayOutcome::Closed => None,
-                        RelayOutcome::MessageTooLarge => {
-                            Some(ProxyFailureCategory::MessageTooLarge)
-                        }
-                        RelayOutcome::IdleTimeout => Some(ProxyFailureCategory::UpstreamTimeout),
-                        RelayOutcome::Failed => Some(ProxyFailureCategory::RelayFailed),
-                        RelayOutcome::ModelRejected(code) => Some(code),
-                    };
-                    lifecycle.complete(Some(status), error);
+                    lifecycle.complete(Some(status), outcome.failure_category());
                 });
                 Ok((response.map(boxed), Some(session)))
             }

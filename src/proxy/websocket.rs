@@ -52,7 +52,7 @@ use crate::domain::{ProviderSnapshot, RequestId};
 use crate::events::{EventBus, RequestLifecycle};
 use crate::proxy::admission::ProxyLimits;
 use crate::proxy::error::GatewayError;
-use crate::proxy::headers::{build_downstream_response_headers, build_upstream_request_headers};
+use crate::proxy::headers::{build_upstream_request_headers, strip_hop_by_hop};
 use crate::routing::{ResolvedRoute, build_upstream_uri};
 use crate::telemetry::{Metrics, ProxyFailureCategory};
 
@@ -120,6 +120,18 @@ pub enum RelayOutcome {
     ///
     /// The string is a stable gateway error code and carries no payload.
     ModelRejected(ProxyFailureCategory),
+}
+
+impl RelayOutcome {
+    pub(super) fn failure_category(self) -> Option<ProxyFailureCategory> {
+        match self {
+            Self::Closed => None,
+            Self::MessageTooLarge => Some(ProxyFailureCategory::MessageTooLarge),
+            Self::IdleTimeout => Some(ProxyFailureCategory::UpstreamTimeout),
+            Self::Failed => Some(ProxyFailureCategory::RelayFailed),
+            Self::ModelRejected(code) => Some(code),
+        }
+    }
 }
 
 /// The WebSocket data-plane implementation and its immutable limits.
@@ -205,13 +217,12 @@ impl WebSocketProxy {
     ) -> Result<(Response<HandshakeBody>, Option<RelayFuture>), GatewayError> {
         let downstream_key = single_header(request.headers(), SEC_WEBSOCKET_KEY)
             .ok_or(GatewayError::InvalidUpgrade)?
-            .as_bytes()
-            .to_vec();
+            .clone();
         let offered_protocols = protocol_tokens(request.headers());
         let upstream_uri = build_upstream_uri(snapshot.endpoint(), route, query)?;
         let upstream_path = upstream_uri
             .path_and_query()
-            .map(|path| path.as_str().to_owned())
+            .cloned()
             .ok_or(GatewayError::InternalError)?;
         let mut headers =
             build_upstream_request_headers(snapshot, request.headers(), downstream_peer)?;
@@ -241,19 +252,16 @@ impl WebSocketProxy {
 
         let on_upgrade = hyper::upgrade::on(request);
         let mut connector = self.connector.clone();
-        let stream = connector
-            .call(upstream_uri.clone())
-            .await
-            .map_err(|error| {
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
-                {
-                    GatewayError::UpstreamTimeout
-                } else {
-                    GatewayError::UpstreamConnectFailed
-                }
-            })?;
+        let stream = connector.call(upstream_uri).await.map_err(|error| {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+            {
+                GatewayError::UpstreamTimeout
+            } else {
+                GatewayError::UpstreamConnectFailed
+            }
+        })?;
 
         // The upstream handshake is driven as an ordinary HTTP/1 exchange so a
         // rejection keeps its body as a live stream on this same connection.
@@ -288,7 +296,7 @@ impl WebSocketProxy {
             // body is read from it; a rejection never becomes a session and
             // nothing here may retry or replace it.
             let (mut parts, body) = upstream_response.into_parts();
-            parts.headers = build_downstream_response_headers(&parts.headers);
+            strip_hop_by_hop(&mut parts.headers);
             return Ok((
                 Response::from_parts(parts, RejectionBody::new(body, self.idle_timeout)),
                 None,
@@ -306,11 +314,9 @@ impl WebSocketProxy {
                 return Err(error);
             }
         };
-        let response = switching_protocols(
-            &downstream_key,
-            upstream_response.headers(),
-            selected_protocol,
-        )?;
+        let (parts, _) = upstream_response.into_parts();
+        let response =
+            switching_protocols(downstream_key.as_bytes(), parts.headers, selected_protocol)?;
         let relay: RelayFuture = Box::pin(run_after_upgrade(
             on_upgrade,
             upstream_connection,
@@ -361,14 +367,7 @@ impl WebSocketProxy {
             }
             Some(relay) => Some(tokio::spawn(async move {
                 let outcome = relay.await.unwrap_or(RelayOutcome::Failed);
-                let error = match outcome {
-                    RelayOutcome::Closed => None,
-                    RelayOutcome::MessageTooLarge => Some(ProxyFailureCategory::MessageTooLarge),
-                    RelayOutcome::IdleTimeout => Some(ProxyFailureCategory::UpstreamTimeout),
-                    RelayOutcome::Failed => Some(ProxyFailureCategory::RelayFailed),
-                    RelayOutcome::ModelRejected(code) => Some(code),
-                };
-                lifecycle.complete(Some(status), error);
+                lifecycle.complete(Some(status), outcome.failure_category());
                 outcome
             })),
         };
@@ -466,7 +465,7 @@ fn validate_upstream_switch(
 /// client's offer.
 fn switching_protocols(
     downstream_key: &[u8],
-    upstream_headers: &HeaderMap,
+    mut headers: HeaderMap,
     selected_protocol: Option<HeaderValue>,
 ) -> Result<Response<HandshakeBody>, GatewayError> {
     let accept = HeaderValue::from_str(&derive_accept_key(downstream_key))
@@ -475,19 +474,16 @@ fn switching_protocols(
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .body(HandshakeBody::empty())
         .map_err(|_| GatewayError::InternalError)?;
-    {
-        let headers = response.headers_mut();
-        headers.extend(build_downstream_response_headers(upstream_headers));
-        headers.remove(SEC_WEBSOCKET_ACCEPT);
-        headers.remove(SEC_WEBSOCKET_PROTOCOL);
-        headers.remove(SEC_WEBSOCKET_EXTENSIONS);
-        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
-        headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
-        if let Some(protocol) = selected_protocol {
-            headers.insert(SEC_WEBSOCKET_PROTOCOL, protocol);
-        }
+    strip_hop_by_hop(&mut headers);
+    headers.remove(SEC_WEBSOCKET_PROTOCOL);
+    headers.remove(SEC_WEBSOCKET_EXTENSIONS);
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
+    if let Some(protocol) = selected_protocol {
+        headers.insert(SEC_WEBSOCKET_PROTOCOL, protocol);
     }
+    *response.headers_mut() = headers;
     Ok(response)
 }
 
@@ -1046,7 +1042,7 @@ mod tests {
         let other_key = b"another-nonce-key==";
         let response = switching_protocols(
             other_key,
-            &upstream,
+            upstream,
             Some(HeaderValue::from_static("openai-realtime-v1")),
         )
         .expect("downstream upgrade");
