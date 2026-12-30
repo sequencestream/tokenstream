@@ -1762,12 +1762,11 @@ impl super::GatewayLookupRepository for PostgresDatabase {
         key_id: &crate::domain::GatewayKeyId,
         selected: Option<&str>,
     ) -> Result<Option<super::GatewayConfiguration>, RepositoryError> {
-        tokio::time::timeout(
+        within(
             self.auth_timeout,
             self.read_gateway_configuration(key_id, selected),
         )
         .await
-        .map_err(|_| RepositoryError::Timeout)?
     }
 }
 
@@ -1777,89 +1776,46 @@ impl PostgresDatabase {
         key_id: &crate::domain::GatewayKeyId,
         selected: Option<&str>,
     ) -> Result<Option<super::GatewayConfiguration>, RepositoryError> {
-        let mut transaction = self.auth.begin().await.map_err(map_transaction_error)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *transaction)
+        let mut transaction = self
+            .auth
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
-            .map_err(map_read_error)?;
+            .map_err(map_transaction_error)?;
 
-        let key = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, account_id, name, key_id, secret_hash, status,
-                        default_provider_id, expires_at,
-                        max_concurrent_requests, max_requests_per_second, max_websockets, created_at
-                 FROM ts_api_key
-                 WHERE key_id = $1",
-        )
-        .bind(key_id.as_str())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(map_read_error)?;
-        let Some(key) = key else {
-            return Ok(None);
-        };
-        let key = key.into_api_key()?;
-        let bindings = sqlx::query_as::<_, ApiKeyBindingRow>(
-            "SELECT api_key_id, provider_id, order_seq
-             FROM ts_api_key_provider
-             WHERE api_key_id = $1
-             ORDER BY order_seq ASC LIMIT $2",
-        )
-        .bind(key.id().get())
-        .bind(i64::try_from(super::MAX_API_KEY_PROVIDERS + 1).expect("bounded bindings"))
-        .fetch_all(&mut *transaction)
-        .await
-        .map_err(map_read_error)?;
-        if bindings.len() > super::MAX_API_KEY_PROVIDERS {
-            return Err(RepositoryError::InvalidStoredData);
-        }
-        let bindings = bindings
-            .into_iter()
-            .map(ApiKeyBindingRow::into_binding)
-            .collect::<Result<Vec<_>, _>>()?;
-        let credential = ApiKeyWithBindings::new(key, bindings);
-        let account = sqlx::query_as::<_, AccountRow>(
-            "SELECT id, name, password_hash, role, status, is_bootstrap, created_at
-             FROM ts_account
-             WHERE id = $1",
-        )
-        .bind(credential.api_key().account_id().get())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(map_read_error)?
-        .map(AccountRow::into_account)
-        .transpose()?;
-        let provider = match super::GatewayConfiguration::selected_provider(&credential, selected) {
-            Some(id) => sqlx::query_as::<_, ProviderRow>(
-                "SELECT id, name, protocol_type, endpoint, upstream_api_key_ciphertext,
-                    status, health, probe_path, probe_interval_ms, probe_timeout_ms, probe_failure_threshold, max_concurrent_requests, max_requests_per_second, created_at
-             FROM ts_provider
-             WHERE id = $1",
-            )
-            .bind(id.get())
+        let Some(row) = sqlx::query_as::<_, super::GatewayKeyRow>(super::GATEWAY_KEY)
+            .bind(key_id.as_str())
             .fetch_optional(&mut *transaction)
             .await
             .map_err(map_read_error)?
-            .map(ProviderRow::into_provider)
-            .transpose()?,
-            None => None,
+        else {
+            return Ok(None);
         };
-        let models = if let Some(provider) = &provider {
-            let rows = sqlx::query_as::<_, ModelResolutionRow>(
-                "SELECT m.name AS name, m.is_default AS is_default, pm.upstream_model AS upstream_model
-                 FROM ts_api_key_model m
-                 LEFT JOIN ts_api_key_model_target t
-                        ON t.api_key_model_id = m.id AND t.provider_id = $1
-                 LEFT JOIN ts_provider_model pm
-                        ON pm.id = t.provider_model_id AND pm.provider_id = t.provider_id
-                 WHERE m.api_key_id = $2
-                 ORDER BY m.order_seq ASC LIMIT $3",
-            )
-            .bind(provider.id().get())
-            .bind(credential.api_key().id().get())
-            .bind(i64::try_from(MAX_API_KEY_MODELS + 1).expect("bounded custom models"))
+        let (key, account) = row.into_parts()?;
+        let bindings = sqlx::query_as::<_, ApiKeyBindingRow>(super::GATEWAY_BINDINGS)
+            .bind(key.id().get())
+            .bind(i64::try_from(super::MAX_API_KEY_PROVIDERS + 1).expect("bounded bindings"))
             .fetch_all(&mut *transaction)
             .await
             .map_err(map_read_error)?;
+        let credential = super::gateway_credential(key, bindings)?;
+        let provider = match super::GatewayConfiguration::selected_provider(&credential, selected) {
+            Some(id) => sqlx::query_as::<_, ProviderRow>(super::GATEWAY_PROVIDER)
+                .bind(id.get())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(map_read_error)?
+                .map(ProviderRow::into_provider)
+                .transpose()?,
+            None => None,
+        };
+        let models = if let Some(provider) = &provider {
+            let rows = sqlx::query_as::<_, ModelResolutionRow>(super::GATEWAY_MODELS)
+                .bind(provider.id().get())
+                .bind(credential.api_key().id().get())
+                .bind(i64::try_from(MAX_API_KEY_MODELS + 1).expect("bounded custom models"))
+                .fetch_all(&mut *transaction)
+                .await
+                .map_err(map_read_error)?;
             model_table_from_rows(rows)?
         } else {
             crate::domain::ModelTable::default()

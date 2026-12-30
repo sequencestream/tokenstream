@@ -557,6 +557,51 @@ async fn expired_and_disabled_credentials_fail_before_upstream_contact() {
 }
 
 #[tokio::test]
+async fn a_missing_owner_fails_closed_without_masking_credential_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = sqlite_database(&directory.path().join("missing-owner.db")).await;
+    let authenticator = authenticator(database.clone());
+    let accounts = credentials(database.clone());
+    let account = bootstrap_account(&accounts).await;
+    let provider = service(database.clone())
+        .create(request(
+            "primary",
+            ProtocolType::OpenAi,
+            "https://api.openai.example",
+            ProviderStatus::Enabled,
+        ))
+        .await
+        .unwrap();
+    let issued = issue_api_key(&accounts, &database, account.id(), vec![provider.id()]).await;
+    let id = issued.api_key().api_key().id().get();
+    let headers = with_bearer(&render(&issued));
+
+    // Simulate a broken reference outside the repository's write checks.
+    sqlx::query("UPDATE ts_api_key SET account_id = account_id + 1 WHERE id = ?")
+        .bind(id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+    for (status, expires_at, error) in [
+        ("enabled", None, GatewayAuthError::UnknownCredential),
+        ("enabled", Some(1_i64), GatewayAuthError::KeyExpired),
+        ("disabled", Some(1_i64), GatewayAuthError::InvalidCredential),
+    ] {
+        sqlx::query("UPDATE ts_api_key SET status = ?, expires_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(expires_at)
+            .bind(id)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            authenticator.authenticate(&headers).await.unwrap_err(),
+            error
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejects_missing_duplicate_and_conflicting_credentials() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let database = sqlite_database(&directory.path().join("shape.db")).await;

@@ -1339,6 +1339,92 @@ impl HealthOutcome {
     }
 }
 
+// Both drivers accept numbered parameters. Only the one-to-one owner is
+// joined here, so neither hash is repeated for each binding or model.
+const GATEWAY_KEY: &str = "
+    SELECT k.id, k.account_id, k.name, k.key_id, k.secret_hash, k.status,
+           k.default_provider_id, k.expires_at, k.max_concurrent_requests,
+           k.max_requests_per_second, k.max_websockets, k.created_at,
+           a.id AS owner_id, a.name AS owner_name, a.password_hash, a.role,
+           a.status AS owner_status, a.is_bootstrap, a.created_at AS owner_created_at
+    FROM ts_api_key k
+    LEFT JOIN ts_account a ON a.id = k.account_id
+    WHERE k.key_id = $1";
+
+const GATEWAY_BINDINGS: &str = "
+    SELECT api_key_id, provider_id, order_seq FROM ts_api_key_provider
+    WHERE api_key_id = $1 ORDER BY order_seq LIMIT $2";
+
+const GATEWAY_PROVIDER: &str = "
+    SELECT id, name, protocol_type, endpoint, upstream_api_key_ciphertext,
+           status, health, probe_path, probe_interval_ms, probe_timeout_ms,
+           probe_failure_threshold, max_concurrent_requests, max_requests_per_second, created_at
+    FROM ts_provider WHERE id = $1";
+
+const GATEWAY_MODELS: &str = "
+    SELECT m.name, m.is_default, pm.upstream_model
+    FROM ts_api_key_model m
+    LEFT JOIN ts_api_key_model_target t
+           ON t.api_key_model_id = m.id AND t.provider_id = $1
+    LEFT JOIN ts_provider_model pm
+           ON pm.id = t.provider_model_id AND pm.provider_id = t.provider_id
+    WHERE m.api_key_id = $2 ORDER BY m.order_seq LIMIT $3";
+
+#[derive(FromRow)]
+struct GatewayKeyRow {
+    #[sqlx(flatten)]
+    key: ApiKeyRow,
+    owner_id: Option<i64>,
+    owner_name: Option<String>,
+    password_hash: Option<String>,
+    role: Option<String>,
+    owner_status: Option<String>,
+    is_bootstrap: Option<bool>,
+    owner_created_at: Option<i64>,
+}
+
+impl GatewayKeyRow {
+    fn into_parts(self) -> Result<(ApiKey, Option<Account>), RepositoryError> {
+        let key = self.key.into_api_key()?;
+        // A missing owner must not hide a disabled or expired credential.
+        let Some(id) = self.owner_id else {
+            return Ok((key, None));
+        };
+        let owner = AccountRow {
+            id,
+            name: self.owner_name.ok_or(RepositoryError::InvalidStoredData)?,
+            password_hash: self
+                .password_hash
+                .ok_or(RepositoryError::InvalidStoredData)?,
+            role: self.role.ok_or(RepositoryError::InvalidStoredData)?,
+            status: self
+                .owner_status
+                .ok_or(RepositoryError::InvalidStoredData)?,
+            is_bootstrap: self
+                .is_bootstrap
+                .ok_or(RepositoryError::InvalidStoredData)?,
+            created_at: self
+                .owner_created_at
+                .ok_or(RepositoryError::InvalidStoredData)?,
+        };
+        Ok((key, Some(owner.into_account()?)))
+    }
+}
+
+fn gateway_credential(
+    key: ApiKey,
+    rows: Vec<ApiKeyBindingRow>,
+) -> Result<ApiKeyWithBindings, RepositoryError> {
+    if rows.len() > MAX_API_KEY_PROVIDERS {
+        return Err(RepositoryError::InvalidStoredData);
+    }
+    let bindings = rows
+        .into_iter()
+        .map(ApiKeyBindingRow::into_binding)
+        .collect::<Result<_, _>>()?;
+    Ok(ApiKeyWithBindings::new(key, bindings))
+}
+
 /// One bounded, consistent configuration view for a data-plane request.
 pub struct GatewayConfiguration {
     pub credential: ApiKeyWithBindings,
@@ -2184,7 +2270,7 @@ pub(crate) fn model_table_from_rows(
     if rows.len() > MAX_API_KEY_MODELS {
         return Err(RepositoryError::Limit);
     }
-    let mut table = ModelTable::default();
+    let mut table = ModelTable::with_capacity(rows.len());
     for row in rows {
         if row.upstream_model.as_deref() == Some("") {
             return Err(RepositoryError::InvalidStoredData);
