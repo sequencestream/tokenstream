@@ -321,7 +321,7 @@ pub enum EmitResult {
 ///
 /// Cloning is an `Arc` bump, and emission performs one non-blocking send per
 /// subscriber. The subscriber set is fixed before either listener binds, so
-/// this type never grows and never allocates per event.
+/// the bus never grows. A single subscriber takes ownership of the event.
 #[derive(Clone, Debug)]
 pub struct EventBus {
     subscribers: Arc<Vec<SubscriberChannel>>,
@@ -353,16 +353,15 @@ impl EventBus {
     /// deliberate: an atomic bus would give every subscriber the fate of the
     /// slowest one, which is the coupling the bus exists to remove.
     pub fn emit(&self, event: LifecycleEvent) -> EmitResult {
-        if self.subscribers.is_empty() {
+        let Some((last, others)) = self.subscribers.split_last() else {
             return EmitResult::Unsubscribed;
-        }
+        };
+        // Never short-circuit delivery when another subscriber drops its copy.
         let mut dropped = false;
-        for subscriber in self.subscribers.iter() {
-            if !subscriber.try_emit(event.clone()) {
-                dropped = true;
-            }
+        for subscriber in others {
+            dropped |= !subscriber.try_emit(event.clone());
         }
-        if dropped {
+        if !last.try_emit(event) || dropped {
             EmitResult::PartiallyDropped
         } else {
             EmitResult::Enqueued
@@ -626,16 +625,10 @@ where
     /// a proxy task, because a proxy task is not waiting on it and must not be
     /// able to learn that it failed.
     ///
-    /// Whatever is still queued when this returns, however it returns, is
-    /// counted as lost, so a queue depth never claims work is pending after the
-    /// worker has gone. The abort path is a task cancellation, which does not
-    /// run this function's body again, so the accounting is done here rather
-    /// than only in the destructor.
+    /// Dropping the receiver accounts for any queued remainder on every exit,
+    /// including cancellation before the worker starts.
     pub async fn run(mut self) {
         if self.store.readiness() != SubscriberReadiness::Ready {
-            // A subscriber that cannot run must not be handed events at all, so
-            // everything still queued for it is counted as lost here.
-            self.drain_remainder();
             return;
         }
         let mut warning = SubscriberWarning::new();
@@ -660,7 +653,6 @@ where
                 self.counters.drop(dropped as u64);
             }
         }
-        self.drain_remainder();
     }
 
     /// Hands one dequeued batch to the subscriber, retrying a transient failure
@@ -719,22 +711,11 @@ where
         }
         SubscriberOutcome::Transient
     }
-
-    /// Counts everything still queued for a worker that will never run.
-    fn drain_remainder(&mut self) {
-        let mut discarded = 0;
-        while self.receiver.try_recv().is_ok() {
-            discarded += 1;
-        }
-        if discarded > 0 {
-            self.counters.remove_queued(discarded);
-            self.counters.drop(discarded as u64);
-        }
-    }
 }
 
 impl<S> Drop for Subscriber<S> {
     fn drop(&mut self) {
+        self.receiver.close();
         let mut discarded = 0;
         while self.receiver.try_recv().is_ok() {
             discarded += 1;
@@ -850,6 +831,18 @@ mod tests {
         assert_eq!(narrow.queued_events(), 1);
         assert_eq!(wide.dropped_events(), 0);
         assert_eq!(wide.queued_events(), 2);
+    }
+
+    #[test]
+    fn a_full_last_subscriber_still_reports_the_drop() {
+        let mut builder = BusBuilder::new();
+        let (_, wide) = attach(&mut builder, 2, Never);
+        let (bus, narrow) = attach(&mut builder, 1, Never);
+        assert_eq!(bus.emit(admitted("a")), EmitResult::Enqueued);
+        assert_eq!(bus.emit(admitted("b")), EmitResult::PartiallyDropped);
+        assert_eq!(wide.queued_events(), 2);
+        assert_eq!(narrow.queued_events(), 1);
+        assert_eq!(narrow.dropped_events(), 1);
     }
 
     #[tokio::test]

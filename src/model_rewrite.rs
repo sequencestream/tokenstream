@@ -50,7 +50,7 @@ pub struct RewrittenBody<B> {
 enum BodyState<B> {
     Original(B),
     Prefixed {
-        pending: std::collections::VecDeque<Bytes>,
+        pending: [Bytes; 2],
         rest: B,
         trailers: Option<HeaderMap>,
     },
@@ -92,24 +92,13 @@ where
                 rest,
                 trailers,
             } => {
-                if let Some(chunk) = pending.pop_front()
-                    && !chunk.is_empty()
-                {
-                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                if let Some(chunk) = pending.iter_mut().find(|chunk| !chunk.is_empty()) {
+                    return Poll::Ready(Some(Ok(Frame::data(std::mem::take(chunk)))));
                 }
-                if !rest.is_end_stream() {
-                    return Pin::new(rest).poll_frame(context);
+                if let Some(headers) = trailers.take() {
+                    return Poll::Ready(Some(Ok(Frame::trailers(headers))));
                 }
-                match Pin::new(rest).poll_frame(context) {
-                    Poll::Ready(None) => {
-                        if let Some(trailers) = trailers.take() {
-                            Poll::Ready(Some(Ok(Frame::trailers(trailers))))
-                        } else {
-                            Poll::Ready(None)
-                        }
-                    }
-                    other => other,
-                }
+                Pin::new(rest).poll_frame(context)
             }
         }
     }
@@ -121,7 +110,7 @@ where
                 pending,
                 rest,
                 trailers,
-            } => pending.is_empty() && rest.is_end_stream() && trailers.is_none(),
+            } => pending.iter().all(Bytes::is_empty) && rest.is_end_stream() && trailers.is_none(),
         }
     }
 
@@ -155,24 +144,18 @@ fn add_len(hint: SizeHint, extra: u64) -> SizeHint {
 pub fn rewrite_text(table: &ModelTable, text: &str) -> Result<Option<String>, ModelRewriteFailure> {
     let bytes = text.as_bytes();
     let truncated = bytes.len() > MODEL_PREFIX_LIMIT;
-    let (head, tail) = if truncated {
-        bytes.split_at(MODEL_PREFIX_LIMIT)
-    } else {
-        (bytes, &[][..])
-    };
-    let decision =
-        decide(head, table, Mode::Message { truncated }, true)?.unwrap_or(Decision::Passthrough);
-    match decision {
+    let head = &bytes[..bytes.len().min(MODEL_PREFIX_LIMIT)];
+    let mut scan = Scan::default();
+    let halt = scan.walk(head, table);
+    match scan.resolve(halt, table, Mode::Message { truncated })? {
         Decision::Passthrough => Ok(None),
-        Decision::Replace(mut replaced) => {
-            replaced.extend_from_slice(tail);
-            let rewritten =
-                String::from_utf8(replaced).map_err(|_| ModelRewriteFailure::Invalid)?;
-            if rewritten == text {
-                Ok(None)
-            } else {
-                Ok(Some(rewritten))
+        Decision::Replace(hit) => {
+            if bytes[hit.start..hit.end] == hit.text {
+                return Ok(None);
             }
+            String::from_utf8(splice(bytes, &hit))
+                .map(Some)
+                .map_err(|_| ModelRewriteFailure::Invalid)
         }
     }
 }
@@ -185,98 +168,60 @@ pub async fn prepare<B>(table: &ModelTable, mut body: B) -> Result<RewrittenBody
 where
     B: Body<Data = Bytes> + Unpin,
 {
+    let mut scan = Scan::default();
     let mut buffered = Vec::new();
     let mut overflow = Bytes::new();
     let mut trailers = None;
-    loop {
-        // `None` means the prefix is undecided, not that the body failed. A
-        // body failure is the `frame()` error below.
-        match decide(&buffered, table, Mode::Request, false) {
-            Ok(Some(decision)) => {
-                return Ok(apply(body, buffered, overflow, trailers, decision));
+    let halt = loop {
+        let Some(frame) = body.frame().await else {
+            break Halt::NeedMore;
+        };
+        let data = match frame.map_err(|_| PrepareError::Read)?.into_data() {
+            Ok(data) if data.is_empty() => continue,
+            Ok(data) => data,
+            Err(frame) => {
+                trailers = frame.into_trailers().ok();
+                break Halt::NeedMore;
             }
-            Ok(None) => {}
-            Err(error) => return Err(PrepareError::Rewrite(error)),
+        };
+        let take = data.len().min(MODEL_PREFIX_LIMIT - buffered.len());
+        buffered.extend_from_slice(&data[..take]);
+        let halt = scan.walk(&buffered, table);
+        if !matches!(halt, Halt::NeedMore) || buffered.len() == MODEL_PREFIX_LIMIT {
+            overflow = data.slice(take..);
+            break halt;
         }
-        if buffered.len() >= MODEL_PREFIX_LIMIT {
-            break;
-        }
-        match body.frame().await {
-            None => break,
-            Some(Err(_)) => return Err(PrepareError::Read),
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(data) if data.is_empty() => {}
-                Ok(data) => {
-                    let room = MODEL_PREFIX_LIMIT - buffered.len();
-                    if data.len() > room {
-                        buffered.extend_from_slice(&data[..room]);
-                        overflow = data.slice(room..);
-                        break;
-                    }
-                    buffered.extend_from_slice(&data);
-                }
-                Err(frame) => {
-                    if let Ok(headers) = frame.into_trailers() {
-                        trailers = Some(headers);
-                    }
-                    break;
-                }
-            },
-        }
-    }
+    };
 
-    let decision = decide(&buffered, table, Mode::Request, true)
+    let length_changed = match scan
+        .resolve(halt, table, Mode::Request)
         .map_err(PrepareError::Rewrite)?
-        .unwrap_or(Decision::Passthrough);
-    Ok(apply(body, buffered, overflow, trailers, decision))
-}
-
-fn apply<B>(
-    body: B,
-    buffered: Vec<u8>,
-    overflow: Bytes,
-    trailers: Option<HeaderMap>,
-    decision: Decision,
-) -> RewrittenBody<B> {
-    match decision {
-        Decision::Passthrough => finish(body, Bytes::from(buffered), overflow, trailers, false),
-        Decision::Replace(replaced) => {
-            let changed = replaced.len() != buffered.len();
-            finish(body, Bytes::from(replaced), overflow, trailers, changed)
+    {
+        Decision::Passthrough if buffered.is_empty() && trailers.is_none() => {
+            return Ok(RewrittenBody::original(body));
         }
-    }
-}
-
-fn finish<B>(
-    body: B,
-    prefix: Bytes,
-    overflow: Bytes,
-    trailers: Option<HeaderMap>,
-    length_changed: bool,
-) -> RewrittenBody<B> {
-    if prefix.is_empty() && overflow.is_empty() && trailers.is_none() {
-        return RewrittenBody::original(body);
-    }
-    let mut pending = std::collections::VecDeque::new();
-    if !prefix.is_empty() {
-        pending.push_back(prefix);
-    }
-    if !overflow.is_empty() {
-        pending.push_back(overflow);
-    }
-    RewrittenBody {
+        Decision::Passthrough => false,
+        Decision::Replace(hit) => {
+            let old_len = hit.end - hit.start;
+            let changed = hit.text.len() != old_len;
+            buffered.reserve_exact(hit.text.len().saturating_sub(old_len));
+            buffered.splice(hit.start..hit.end, hit.text);
+            changed
+        }
+    };
+    Ok(RewrittenBody {
         state: BodyState::Prefixed {
-            pending,
+            pending: [Bytes::from(buffered), overflow],
             rest: body,
             trailers,
         },
         length_changed,
-    }
+    })
 }
 
 enum Decision {
     Passthrough,
-    Replace(Vec<u8>),
+    Replace(Replacement),
 }
 
 /// What is being scanned, which decides how a payload without a model is treated.
@@ -289,43 +234,6 @@ enum Mode {
     /// A WebSocket client message: only a top-level model is checked.
     /// `truncated` means the scanned bytes are a prefix of a longer message.
     Message { truncated: bool },
-}
-
-/// Decides the rewrite from the bytes read so far.
-///
-/// `Ok(None)` means a later byte could still change the outcome; it is only
-/// returned while `finished` is false.
-fn decide(
-    bytes: &[u8],
-    table: &ModelTable,
-    mode: Mode,
-    finished: bool,
-) -> Result<Option<Decision>, ModelRewriteFailure> {
-    let mut scan = Scan::new(bytes, table);
-    let halt = scan.walk();
-    let settled = match halt {
-        Halt::Reject(error) => return Err(error),
-        Halt::NeedMore { .. } if !finished => return Ok(None),
-        Halt::NeedMore { inside_model: true } => return Err(ModelRewriteFailure::Invalid),
-        other => other,
-    };
-    if let Some(hit) = &scan.hit {
-        return Ok(Some(Decision::Replace(splice(bytes, hit))));
-    }
-    let decision = match (mode, settled) {
-        (Mode::Request, Halt::Closed { open, empty }) => {
-            Decision::Replace(splice(bytes, &injection(table, open, empty)?))
-        }
-        (Mode::Request, Halt::NotObject) => return Err(ModelRewriteFailure::NotAllowed),
-        (Mode::Request, Halt::Malformed) => return Err(ModelRewriteFailure::Invalid),
-        (Mode::Request, _) if bytes.iter().all(u8::is_ascii_whitespace) => Decision::Passthrough,
-        (Mode::Request, _) => return Err(ModelRewriteFailure::Invalid),
-        (Mode::Message { truncated: true }, Halt::NeedMore { .. }) => {
-            return Err(ModelRewriteFailure::Invalid);
-        }
-        (Mode::Message { .. }, _) => Decision::Passthrough,
-    };
-    Ok(Some(decision))
 }
 
 /// The default model inserted as the first member of an object without one.
@@ -371,12 +279,35 @@ fn splice(bytes: &[u8], replacement: &Replacement) -> Vec<u8> {
     out
 }
 
-struct Scan<'a> {
-    input: &'a [u8],
+/// Offsets refer to the growing prefix, so reallocating it between frames is safe.
+#[derive(Default)]
+struct Scan {
     index: usize,
-    table: &'a ModelTable,
-    model_seen: bool,
+    open: usize,
+    phase: Phase,
+    decoded: String,
     hit: Option<Replacement>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Start,
+    Key {
+        first: bool,
+    },
+    KeyString,
+    Colon {
+        model: bool,
+    },
+    Value {
+        model: bool,
+    },
+    ModelString {
+        start: usize,
+    },
+    Skipping(IgnoredValue),
+    Separator,
 }
 
 enum Halt {
@@ -390,9 +321,7 @@ enum Halt {
         empty: bool,
     },
     /// The bytes ended before the scan could settle.
-    NeedMore {
-        inside_model: bool,
-    },
+    NeedMore,
     Reject(ModelRewriteFailure),
 }
 
@@ -401,169 +330,245 @@ enum Stop {
     Invalid,
 }
 
-enum Skip {
-    Done,
-    NeedMore,
-    Confused,
-}
-
-const NEED_MORE: Halt = Halt::NeedMore {
-    inside_model: false,
-};
-
-impl<'a> Scan<'a> {
-    fn new(input: &'a [u8], table: &'a ModelTable) -> Self {
-        Self {
-            input,
-            index: 0,
-            table,
-            model_seen: false,
-            hit: None,
+impl Scan {
+    /// Resolve only when the scan stops, at EOF, or at the prefix bound.
+    fn resolve(
+        self,
+        halt: Halt,
+        table: &ModelTable,
+        mode: Mode,
+    ) -> Result<Decision, ModelRewriteFailure> {
+        if let Halt::Reject(error) = halt {
+            return Err(error);
+        }
+        if let Some(hit) = self.hit {
+            return Ok(Decision::Replace(hit));
+        }
+        match (mode, halt) {
+            (_, Halt::NeedMore) if matches!(self.phase, Phase::ModelString { .. }) => {
+                Err(ModelRewriteFailure::Invalid)
+            }
+            (Mode::Request, Halt::Closed { open, empty }) => {
+                injection(table, open, empty).map(Decision::Replace)
+            }
+            (Mode::Request, Halt::NotObject) => Err(ModelRewriteFailure::NotAllowed),
+            (Mode::Request, Halt::NeedMore) if matches!(self.phase, Phase::Start) => {
+                Ok(Decision::Passthrough)
+            }
+            (Mode::Request, _) | (Mode::Message { truncated: true }, Halt::NeedMore) => {
+                Err(ModelRewriteFailure::Invalid)
+            }
+            (Mode::Message { .. }, _) => Ok(Decision::Passthrough),
         }
     }
 
-    fn walk(&mut self) -> Halt {
-        if self.skip_ws().is_err() {
-            return NEED_MORE;
-        }
-        if self.peek() != Some(b'{') {
-            return Halt::NotObject;
-        }
-        let open = self.index;
-        self.index += 1;
-        self.top_object(open)
-    }
-
-    /// Reads one top-level object, recording at most one `model` string.
-    ///
-    /// A second `model`, a `model` whose value is not a string, and a name that
-    /// is not a custom model on this provider reject.
-    fn top_object(&mut self, open: usize) -> Halt {
-        let mut empty = true;
-        loop {
-            if self.skip_ws().is_err() {
-                return NEED_MORE;
-            }
-            match self.peek() {
-                Some(b'}') if empty => {
-                    return Halt::Closed { open, empty };
+    /// Resume at the first unread byte. Only a split escape or UTF-8 character
+    /// can require rereading bytes, at most one surrogate pair.
+    fn walk(&mut self, input: &[u8], table: &ModelTable) -> Halt {
+        use Phase::*;
+        while let Some(&byte) = input.get(self.index) {
+            match &mut self.phase {
+                Skipping(value) => {
+                    if !value.advance(input, &mut self.index) {
+                        break;
+                    }
+                    self.phase = Separator;
+                    continue;
                 }
-                Some(b'"') => {}
-                Some(_) => return Halt::Malformed,
-                None => return NEED_MORE,
-            }
-            let key = match self.decode_string() {
-                Ok(key) => key,
-                Err(Stop::NeedMore) => return NEED_MORE,
-                Err(Stop::Invalid) => return Halt::Malformed,
-            };
-            empty = false;
-            let is_model = key == "model";
-            if is_model {
-                if self.model_seen {
-                    return Halt::Reject(ModelRewriteFailure::Invalid);
+                KeyString | ModelString { .. } => {
+                    if let Err(halt) = self.read_string(input, table) {
+                        return halt;
+                    }
+                    continue;
                 }
-                self.model_seen = true;
-            }
-            if self.skip_ws().is_err() {
-                return NEED_MORE;
-            }
-            if self.peek() != Some(b':') {
-                return Halt::Malformed;
+                _ if byte.is_ascii_whitespace() => {}
+                Start => {
+                    if byte != b'{' {
+                        return Halt::NotObject;
+                    }
+                    self.open = self.index;
+                    self.phase = Key { first: true };
+                }
+                Key { first: true } if byte == b'}' => {
+                    return Halt::Closed {
+                        open: self.open,
+                        empty: true,
+                    };
+                }
+                Key { .. } if byte == b'"' => self.phase = KeyString,
+                Colon { model } if byte == b':' => self.phase = Value { model: *model },
+                Value { model: true } => {
+                    if byte != b'"' {
+                        return Halt::Reject(ModelRewriteFailure::Invalid);
+                    }
+                    self.phase = ModelString { start: self.index };
+                }
+                Value { model: false } => {
+                    self.phase = Skipping(match byte {
+                        b'"' => IgnoredValue::Nested {
+                            depth: 0,
+                            string: true,
+                            escaped: false,
+                        },
+                        b'{' | b'[' => IgnoredValue::Nested {
+                            depth: 1,
+                            string: false,
+                            escaped: false,
+                        },
+                        b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => IgnoredValue::Atom,
+                        _ => return Halt::Malformed,
+                    });
+                }
+                Separator if byte == b',' => self.phase = Key { first: false },
+                Separator if byte == b'}' => {
+                    return Halt::Closed {
+                        open: self.open,
+                        empty: false,
+                    };
+                }
+                _ => return Halt::Malformed,
             }
             self.index += 1;
-            if self.skip_ws().is_err() {
-                return NEED_MORE;
+        }
+        Halt::NeedMore
+    }
+
+    fn read_string(&mut self, input: &[u8], table: &ModelTable) -> Result<(), Halt> {
+        use Phase::*;
+        let mut cursor = Cursor {
+            input,
+            index: self.index,
+        };
+        let result = cursor.read_string(&mut self.decoded);
+        self.index = cursor.index;
+        match result {
+            Err(Stop::NeedMore) => return Err(Halt::NeedMore),
+            Err(Stop::Invalid) if matches!(self.phase, KeyString) => {
+                return Err(Halt::Malformed);
             }
-            if is_model {
-                if self.peek() != Some(b'"') {
-                    return Halt::Reject(ModelRewriteFailure::Invalid);
+            Err(Stop::Invalid) => return Err(Halt::Reject(ModelRewriteFailure::Invalid)),
+            Ok(()) => {}
+        }
+        if let ModelString { start } = self.phase {
+            let upstream = match table.lookup(&self.decoded) {
+                ModelLookup::Upstream(name) => name,
+                ModelLookup::Unavailable => {
+                    return Err(Halt::Reject(ModelRewriteFailure::Unavailable));
                 }
-                let start = self.index;
-                let decoded = match self.decode_string() {
-                    Ok(value) => value,
-                    Err(Stop::NeedMore) => return Halt::NeedMore { inside_model: true },
-                    Err(Stop::Invalid) => return Halt::Reject(ModelRewriteFailure::Invalid),
-                };
-                let end = self.index;
-                match self.table.lookup(&decoded) {
-                    ModelLookup::Upstream(upstream) => {
-                        self.hit = Some(Replacement {
-                            start,
-                            end,
-                            text: quote(upstream).into_bytes(),
-                        });
-                    }
-                    ModelLookup::Unavailable => {
-                        return Halt::Reject(ModelRewriteFailure::Unavailable);
-                    }
-                    ModelLookup::NotAllowed => {
-                        return Halt::Reject(ModelRewriteFailure::NotAllowed);
+                ModelLookup::NotAllowed => {
+                    return Err(Halt::Reject(ModelRewriteFailure::NotAllowed));
+                }
+            };
+            self.hit = Some(Replacement {
+                start,
+                end: self.index,
+                text: quote(upstream).into_bytes(),
+            });
+            self.phase = Separator;
+        } else {
+            let model = self.decoded == "model";
+            if model && self.hit.is_some() {
+                return Err(Halt::Reject(ModelRewriteFailure::Invalid));
+            }
+            self.phase = Colon { model };
+        }
+        self.decoded.clear();
+        Ok(())
+    }
+}
+
+/// Only structure matters for values other than a top-level model.
+enum IgnoredValue {
+    Atom,
+    Nested {
+        depth: usize,
+        string: bool,
+        escaped: bool,
+    },
+}
+
+impl IgnoredValue {
+    fn advance(&mut self, input: &[u8], index: &mut usize) -> bool {
+        let Self::Nested {
+            depth,
+            string,
+            escaped,
+        } = self
+        else {
+            while let Some(&byte) = input.get(*index) {
+                if byte.is_ascii_whitespace()
+                    || matches!(byte, b',' | b'}' | b']' | b'{' | b'[' | b'"' | b':')
+                {
+                    return true;
+                }
+                *index += 1;
+            }
+            return false;
+        };
+        while let Some(&byte) = input.get(*index) {
+            *index += 1;
+            if *string {
+                if *escaped {
+                    *escaped = false;
+                } else if byte == b'\\' {
+                    *escaped = true;
+                } else if byte == b'"' {
+                    *string = false;
+                    if *depth == 0 {
+                        return true;
                     }
                 }
             } else {
-                match self.skip_value() {
-                    Skip::Done => {}
-                    Skip::NeedMore => return NEED_MORE,
-                    Skip::Confused => return Halt::Malformed,
+                match byte {
+                    b'"' => *string = true,
+                    b'{' | b'[' => *depth += 1,
+                    b'}' | b']' => {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            if self.skip_ws().is_err() {
-                return NEED_MORE;
-            }
-            match self.peek() {
-                Some(b',') => self.index += 1,
-                Some(b'}') => return Halt::Closed { open, empty },
-                Some(_) => return Halt::Malformed,
-                None => return NEED_MORE,
+        }
+        false
+    }
+}
+
+struct Cursor<'a> {
+    input: &'a [u8],
+    index: usize,
+}
+
+impl Cursor<'_> {
+    fn read_string(&mut self, decoded: &mut String) -> Result<(), Stop> {
+        loop {
+            let start = self.index;
+            let ch = match self.bump()? {
+                b'"' => return Ok(()),
+                b'\\' => self.decode_escape(),
+                byte if byte < 0x20 => return Err(Stop::Invalid),
+                byte if byte < 0x80 => Ok(byte as char),
+                _ => {
+                    self.index = start;
+                    self.decode_utf8()
+                }
+            };
+            match ch {
+                Ok(ch) => decoded.push(ch),
+                Err(error) => {
+                    self.index = start;
+                    return Err(error);
+                }
             }
         }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.input.get(self.index).copied()
     }
 
     fn bump(&mut self) -> Result<u8, Stop> {
         let byte = *self.input.get(self.index).ok_or(Stop::NeedMore)?;
         self.index += 1;
         Ok(byte)
-    }
-
-    fn bump_raw(&mut self) -> Option<u8> {
-        let byte = self.input.get(self.index).copied()?;
-        self.index += 1;
-        Some(byte)
-    }
-
-    fn skip_ws(&mut self) -> Result<(), ()> {
-        while self.index < self.input.len() && self.input[self.index].is_ascii_whitespace() {
-            self.index += 1;
-        }
-        if self.index >= self.input.len() {
-            Err(())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn decode_string(&mut self) -> Result<String, Stop> {
-        if self.bump()? != b'"' {
-            return Err(Stop::Invalid);
-        }
-        let mut decoded = String::new();
-        loop {
-            match self.bump()? {
-                b'"' => return Ok(decoded),
-                b'\\' => decoded.push(self.decode_escape()?),
-                byte if byte < 0x20 => return Err(Stop::Invalid),
-                byte if byte < 0x80 => decoded.push(byte as char),
-                _ => {
-                    self.index -= 1;
-                    decoded.push(self.decode_utf8()?);
-                }
-            }
-        }
     }
 
     fn decode_escape(&mut self) -> Result<char, Stop> {
@@ -634,93 +639,12 @@ impl<'a> Scan<'a> {
         self.index += width;
         Ok(ch)
     }
-
-    fn skip_value(&mut self) -> Skip {
-        match self.peek() {
-            None => Skip::NeedMore,
-            Some(b'"') => self.skip_string(),
-            Some(b'{' | b'[') => self.skip_container(),
-            Some(b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => self.skip_atom(),
-            Some(_) => Skip::Confused,
-        }
-    }
-
-    fn skip_string(&mut self) -> Skip {
-        if self.bump_raw() != Some(b'"') {
-            return Skip::Confused;
-        }
-        loop {
-            let Some(byte) = self.bump_raw() else {
-                return Skip::NeedMore;
-            };
-            if byte == b'\\' {
-                if self.bump_raw().is_none() {
-                    return Skip::NeedMore;
-                }
-                continue;
-            }
-            if byte == b'"' {
-                return Skip::Done;
-            }
-        }
-    }
-
-    fn skip_container(&mut self) -> Skip {
-        if !matches!(self.bump_raw(), Some(b'{' | b'[')) {
-            return Skip::Confused;
-        }
-        let mut depth = 1usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        while depth > 0 {
-            let Some(byte) = self.bump_raw() else {
-                return Skip::NeedMore;
-            };
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth -= 1,
-                _ => {}
-            }
-        }
-        Skip::Done
-    }
-
-    fn skip_atom(&mut self) -> Skip {
-        let start = self.index;
-        while self.index < self.input.len() {
-            let byte = self.input[self.index];
-            if byte.is_ascii_whitespace()
-                || matches!(byte, b',' | b'}' | b']' | b'{' | b'[' | b'"' | b':')
-            {
-                break;
-            }
-            self.index += 1;
-        }
-        if self.index == start {
-            Skip::Confused
-        } else if self.index >= self.input.len() {
-            Skip::NeedMore
-        } else {
-            Skip::Done
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::{BodyExt, Empty, Full};
+    use http_body_util::{BodyExt, Empty, Full, StreamBody};
 
     fn table() -> ModelTable {
         let mut table = ModelTable::default();
@@ -905,6 +829,73 @@ mod tests {
             prepare(&table(), Full::new(Bytes::from(body))).await.err(),
             Some(PrepareError::Rewrite(ModelRewriteFailure::Invalid))
         );
+    }
+
+    #[tokio::test]
+    async fn single_byte_frames_preserve_strings_nesting_and_model_decisions() {
+        let mut models = table();
+        models.insert("中😃".into(), Some("short".into()), false);
+        let input = r#" { "a":true,"x":[{"model":"ignored","s":"\"}"}],"y":"\\","mod\u0065l" : "中\uD83D\uDE03" }"#;
+        let expected = input.replace(r#"中\uD83D\uDE03"#, "short");
+        let frames = input
+            .as_bytes()
+            .iter()
+            .map(|&byte| Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(vec![byte]))));
+        let body = StreamBody::new(futures_util::stream::iter(frames));
+        let rewritten = prepare(&models, body).await.unwrap();
+        assert!(rewritten.length_changed());
+        assert_eq!(rewritten.collect().await.unwrap().to_bytes(), expected);
+    }
+
+    #[tokio::test]
+    async fn fragmented_invalid_models_fail_before_reading_the_next_frame() {
+        for (head, tail) in [
+            (r#"{"model":"coding","mod"#, r#"\u0065l""#),
+            (r#"{"model":"\uD83D"#, r#"\u0041"#),
+            (r#"{"model":"cod\"#, "q"),
+        ] {
+            let frames = [head, tail]
+                .into_iter()
+                .map(|s| {
+                    Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(s.as_bytes())))
+                })
+                .chain(std::iter::once_with(|| panic!("read past rejection")));
+            let body = StreamBody::new(futures_util::stream::iter(frames));
+            assert_eq!(
+                prepare(&table(), body).await.err(),
+                Some(PrepareError::Rewrite(ModelRewriteFailure::Invalid))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_trailers_after_a_whitespace_prefix() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-test", "end".parse().unwrap());
+        let frames = [
+            Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b" "))),
+            Ok(Frame::trailers(trailers.clone())),
+        ];
+        let body = StreamBody::new(futures_util::stream::iter(frames));
+        let mut rewritten = prepare(&table(), body).await.unwrap();
+        let data = rewritten.frame().await.unwrap().unwrap();
+        assert_eq!(data.data_ref().unwrap().as_ref(), b" ");
+        let end = rewritten.frame().await.unwrap().unwrap();
+        assert_eq!(end.trailers_ref(), Some(&trailers));
+        assert!(rewritten.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_overflow_and_exact_size() {
+        let prefix = format!(
+            r#"{{"model":"coding","text":"{}"}}"#,
+            "z".repeat(MODEL_PREFIX_LIMIT)
+        );
+        let body = Full::new(Bytes::copy_from_slice(prefix.as_bytes()));
+        let expected = prefix.replace("coding", "gpt-5.2-codex");
+        let rewritten = prepare(&table(), body).await.unwrap();
+        assert_eq!(rewritten.size_hint().exact(), Some(expected.len() as u64));
+        assert_eq!(rewritten.collect().await.unwrap().to_bytes(), expected);
     }
 
     #[tokio::test]

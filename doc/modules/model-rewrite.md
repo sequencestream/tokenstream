@@ -23,7 +23,9 @@ Every request is checked, because only declared names are allowed. The adapter l
 top-level JSON string named `model`:
 
 - On HTTP, the search covers a bounded prefix of the request body, and stops as soon as the prefix
-  decides the outcome. Preparation occupies global connection capacity and has a total deadline
+  decides the outcome. Each fragment continues from the previous scan position, including inside
+  strings and nested values. Total scanning work grows linearly with the prefix and the number of
+  fragments. Preparation occupies global connection capacity and has a total deadline
   equal to the configured stream idle timeout; cancellation drops the read. Per-provider and
   per-credential rate allowances are consumed only after preparation succeeds. Bytes after the
   prefix stream through, and the body is never accumulated in full. When the bytes change length,
